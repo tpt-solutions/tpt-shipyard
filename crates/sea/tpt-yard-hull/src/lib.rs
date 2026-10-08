@@ -167,6 +167,55 @@ pub enum SeamType {
     DockJoint,
 }
 
+/// Why a block division could not be produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DivisionError {
+    /// A hull dimension, the crane capacity or the workshop length is NaN,
+    /// infinite, zero or negative.
+    InvalidInput(&'static str),
+    /// The crane or workshop would need more than [`MAX_BLOCKS_PER_TIER`]
+    /// blocks per tier: the division is infeasible, not a real plan.
+    TooManyBlocks,
+}
+
+impl fmt::Display for DivisionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            DivisionError::InvalidInput(what) => {
+                write!(f, "{what} must be finite and positive")
+            }
+            DivisionError::TooManyBlocks => write!(
+                f,
+                "more than {MAX_BLOCKS_PER_TIER} blocks per tier: crane capacity or workshop length is far too small for this hull"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for DivisionError {}
+
+/// Upper bound on longitudinal blocks per tier before the division is
+/// declared infeasible (a ship is built from tens, not thousands, of blocks
+/// per tier; a tiny crane would otherwise emit ~10^5 blocks).
+pub const MAX_BLOCKS_PER_TIER: u32 = 10_000;
+
+/// True for a finite, strictly positive value (rejects NaN and infinity,
+/// which `x <= 0.0` guards let through).
+fn finite_positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
+/// Longitudinal division count `ceil(loa / max_len)`, guarded against
+/// `as u32` saturation.
+fn divisions_for(loa_m: f64, max_len_m: f64) -> Result<u32, DivisionError> {
+    let n = (loa_m / max_len_m).ceil().max(1.0);
+    if !n.is_finite() || n > f64::from(MAX_BLOCKS_PER_TIER) {
+        return Err(DivisionError::TooManyBlocks);
+    }
+    // In range by the guard above.
+    Ok(n as u32)
+}
+
 /// The hull construction: form geometry, blocks, and the join plan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HullConstruction {
@@ -249,14 +298,37 @@ impl HullConstruction {
     /// **internal-structure factor** of 4 covering decks, transverse and
     /// longitudinal bulkheads, floors, girders and foundation steel — a bare
     /// shell envelope runs ~4× light against real cargo-ship steel weights.
+    ///
+    /// Invalid input (NaN/infinite/non-positive crane capacity, workshop
+    /// length or hull dimension) or an absurd block count yields no blocks;
+    /// use [`try_block_division`](Self::try_block_division) for the reason.
     pub fn block_division(
         &self,
         crane_capacity_kn: f64,
         workshop_dimensions: Dimensions,
     ) -> Vec<HullBlock> {
+        self.try_block_division(crane_capacity_kn, workshop_dimensions)
+            .unwrap_or_default()
+    }
+
+    /// As [`block_division`](Self::block_division), reporting why a division
+    /// is impossible. `depth_bands == 0` is a legitimate empty division.
+    ///
+    /// # Errors
+    ///
+    /// [`DivisionError::InvalidInput`] for a non-finite or non-positive
+    /// crane capacity, workshop length or hull dimension, and
+    /// [`DivisionError::TooManyBlocks`] when more than
+    /// [`MAX_BLOCKS_PER_TIER`] blocks per tier would be needed.
+    pub fn try_block_division(
+        &self,
+        crane_capacity_kn: f64,
+        workshop_dimensions: Dimensions,
+    ) -> Result<Vec<HullBlock>, DivisionError> {
         if self.hull_form.depth_bands == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
+        self.validate_division_inputs(crane_capacity_kn, workshop_dimensions)?;
         let g = self.hull_form;
         let crane_limit_kn = crane_capacity_kn * 0.9; // rigging allowance
         let band_height = g.depth_m / g.depth_bands as f64;
@@ -275,8 +347,8 @@ impl HullConstruction {
         // the division infeasible, and clamping would hide that.
         let max_len_weight = crane_limit_kn * 1000.0 / 9.81 / kg_per_m_per_tier.max(1e-6);
         let max_len = max_len_weight.min(workshop_dimensions.length).max(1e-3);
-        let n_x = (g.loa_m / max_len).ceil().max(1.0) as u32;
-        let block_len = g.loa_m / n_x as f64;
+        let n_x = divisions_for(g.loa_m, max_len)?;
+        let block_len = g.loa_m / f64::from(n_x);
 
         let mut blocks = Vec::new();
         let mut id = BlockId(1);
@@ -304,7 +376,31 @@ impl HullConstruction {
                 id = BlockId(id.0 + 1);
             }
         }
-        blocks
+        Ok(blocks)
+    }
+
+    fn validate_division_inputs(
+        &self,
+        crane_capacity_kn: f64,
+        workshop_dimensions: Dimensions,
+    ) -> Result<(), DivisionError> {
+        let g = self.hull_form;
+        for (ok, what) in [
+            (finite_positive(crane_capacity_kn), "crane capacity"),
+            (
+                finite_positive(workshop_dimensions.length),
+                "workshop length",
+            ),
+            (finite_positive(g.loa_m), "hull length"),
+            (finite_positive(g.boa_m), "hull breadth"),
+            (finite_positive(g.depth_m), "hull depth"),
+            (finite_positive(g.areal_density_kg_m2), "areal density"),
+        ] {
+            if !ok {
+                return Err(DivisionError::InvalidInput(what));
+            }
+        }
+        Ok(())
     }
 
     /// The erection sequence for the given blocks: bottom tier first
@@ -386,7 +482,11 @@ impl HullConstruction {
         objective: &PlanObjective,
     ) -> Vec<CandidatePlan> {
         let g = self.hull_form;
-        if g.depth_bands == 0 || !crane_capacity_kn.is_finite() || crane_capacity_kn <= 0.0 {
+        if g.depth_bands == 0
+            || self
+                .validate_division_inputs(crane_capacity_kn, workshop_dimensions)
+                .is_err()
+        {
             return Vec::new();
         }
         let crane_limit_kn = crane_capacity_kn * 0.9;
@@ -400,7 +500,9 @@ impl HullConstruction {
             let kg_per_m = factor * g.areal_density_kg_m2 * (g.boa_m + 2.0 * band_height);
             let max_len_weight = crane_limit_kn * 1000.0 / 9.81 / kg_per_m.max(1e-6);
             let max_len = max_len_weight.min(workshop_dimensions.length).max(1e-3);
-            let n_x_min = (g.loa_m / max_len).ceil().max(1.0) as u32;
+            let Ok(n_x_min) = divisions_for(g.loa_m, max_len) else {
+                continue; // this tier count needs an absurd number of blocks
+            };
             for nx in n_x_min..=objective.max_x_divisions.max(1) {
                 let block_len = g.loa_m / nx as f64;
                 let heaviest_t = kg_per_m * block_len / 1000.0;
@@ -408,12 +510,7 @@ impl HullConstruction {
                 if heaviest_t * 1000.0 * 9.81 > crane_limit_kn * 1000.0 {
                     continue;
                 }
-                // Seams: transverse butts between x-adjacent blocks per
-                // tier (length ~ beam) and longitudinal butts between
-                // tiers per x position (length ~ LOA).
-                let transverse = (nx - 1) as f64 * nz as f64 * g.boa_m;
-                let longitudinal = nx as f64 * (nz - 1) as f64 * g.loa_m;
-                let seam_length = transverse + longitudinal;
+                let seam_length = seam_length_m(&g, nx, nz);
                 let lifts = nx * nz;
                 let weld_hours = seam_length / objective.weld_speed_m_h.max(1e-6);
                 let lift_hours = lifts as f64 * objective.hours_per_lift;
@@ -476,6 +573,26 @@ impl HullConstruction {
     }
 }
 
+/// Erection seam length of an `nx` x `nz` block grid, m, counted from the
+/// grid itself:
+///
+/// - `nx - 1` transverse butt planes, each cutting the full midship girth
+///   `beam + 2 * depth` (bottom plus both sides; the tiers stack to the full
+///   depth, so the girth does not depend on `nz`);
+/// - `nz - 1` tier interfaces, each a port and a starboard shell seam running
+///   the full length: `2 * LOA` (the old `nx * (nz - 1) * LOA` multiplied
+///   the length of one block's seam by the block count, and used the beam
+///   rather than the girth for the transverse butts).
+///
+/// Deck/inner-bottom plate seams between tiers are not counted (screening
+/// value).
+fn seam_length_m(g: &HullGeometry, nx: u32, nz: u32) -> f64 {
+    let girth = g.boa_m + 2.0 * g.depth_m;
+    let transverse = f64::from(nx - 1) * girth;
+    let longitudinal = f64::from(nz - 1) * 2.0 * g.loa_m;
+    transverse + longitudinal
+}
+
 /// Longitudinal distance of a block centre from midship, m (the hull runs
 /// x ∈ [0, LOA], so midship is at LOA/2 — measuring from the origin would
 /// order the sequence end-to-end instead of midship-outward).
@@ -513,9 +630,9 @@ mod tests {
             .windows(2)
             .all(|w| w[0].score_hours <= w[1].score_hours));
         let best = &plans[0];
-        // Seam length formula: (nx-1)*nz*boa + nx*(nz-1)*loa.
+        // Seam length from the grid (see `seam_length_hand_counted_2x2`).
         let (nx, nz) = (best.x_divisions as f64, best.depth_bands as f64);
-        let expected_seam = (nx - 1.0) * nz * 22.0 + nx * (nz - 1.0) * 140.0;
+        let expected_seam = (nx - 1.0) * (22.0 + 2.0 * 12.0) + (nz - 1.0) * 2.0 * 140.0;
         assert!((best.seam_length_m - expected_seam).abs() < 1e-9);
         // Feasibility: nothing in the list exceeds the derated crane.
         for p in &plans {
@@ -534,6 +651,66 @@ mod tests {
         assert!(hull
             .optimize_division(10.0, Dimensions::new(24.0, 30.0, 14.0), &obj)
             .is_empty());
+    }
+
+    /// Regression (8A20): seam lengths counted by hand on a 2 x 2 grid of
+    /// the 140 x 22 x 12 m hull (blocks 70 m long, 6 m tall, 22 m wide):
+    /// one transverse butt plane across the midship section, girth =
+    /// bottom 22 + two sides of 12 = 46 m; one tier interface with a port
+    /// and a starboard shell seam of the full 140 m = 280 m; total 326 m.
+    /// 4 x 2 grid: 3 butt planes x 46 + 280 = 418 m (the old formula gave
+    /// 3*2*22 + 4*1*140 = 692 m: it scaled the 140 m interface by the block
+    /// count).
+    #[test]
+    fn seam_length_hand_counted_2x2() {
+        let hull = container_ship();
+        let obj = PlanObjective::default();
+        // An 80 m workshop admits 70 m blocks, so a 2 x 2 plan exists.
+        let plans = hull.optimize_division(40_000.0, Dimensions::new(80.0, 30.0, 14.0), &obj);
+        let grid = |nx: u32, nz: u32| {
+            plans
+                .iter()
+                .find(|p| p.x_divisions == nx && p.depth_bands == nz)
+                .unwrap_or_else(|| panic!("no {nx}x{nz} plan"))
+        };
+        assert!((grid(2, 2).seam_length_m - 326.0).abs() < 1e-9);
+        assert!((grid(4, 2).seam_length_m - 418.0).abs() < 1e-9);
+        // Single tier: no tier interfaces, only the transverse butts.
+        assert!((grid(2, 1).seam_length_m - 46.0).abs() < 1e-9);
+        assert_eq!(grid(2, 2).n_lifts, 4);
+    }
+
+    /// Regression (8A20): NaN / negative / infinite crane capacity (and
+    /// workshop length) used to fall through `max(1e-3)` and emit ~140 000
+    /// blocks per tier; now the division is empty with a reason.
+    #[test]
+    fn invalid_crane_gives_no_blocks() {
+        let hull = container_ship();
+        let ws = Dimensions::new(24.0, 30.0, 14.0);
+        for bad in [f64::NAN, -5.0, 0.0, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(hull.block_division(bad, ws).is_empty(), "crane {bad}");
+            assert!(matches!(
+                hull.try_block_division(bad, ws),
+                Err(DivisionError::InvalidInput(_))
+            ));
+            assert!(hull
+                .optimize_division(bad, ws, &PlanObjective::default())
+                .is_empty());
+        }
+        assert!(hull
+            .block_division(40_000.0, Dimensions::new(f64::NAN, 30.0, 14.0))
+            .is_empty());
+        // A real but hopelessly small crane exceeds the block cap rather
+        // than saturating `as u32`.
+        assert_eq!(
+            hull.try_block_division(1e-9, ws),
+            Err(DivisionError::TooManyBlocks)
+        );
+        assert!(DivisionError::TooManyBlocks
+            .to_string()
+            .contains("blocks per tier"));
+        // Sane input still divides.
+        assert!(!hull.block_division(40_000.0, ws).is_empty());
     }
 
     /// Review 7B leftover: an explicit workshop *cross-section* check —
