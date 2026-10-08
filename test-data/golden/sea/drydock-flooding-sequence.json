@@ -16,17 +16,17 @@
   "flood_rate_m3_hr": 5000.0,
   "expected": {
     "n_steps": 14,
-    "final_water_level_m": 3.71,
+    "final_water_level_m": 4.71,
     "final_draft_m": 2.71,
     "final_gm_m": 8.681,
     "final_displaced_kg": 4000000.0,
-    "total_time_hours": 4.452,
+    "total_time_hours": 4.8716,
     "stable_at_every_level": true,
-    "aground_steps": 9
+    "aground_steps": 10
   },
   "tolerance": {
     "relative": 0.002,
     "note": "closed-form level schedule: exact within rounding"
   },
-  "description": " Regenerated after the review 7B GM fix (BM = Cwp*B^2/(12*Cb*T), Cwp = (1+2Cb)/3) and float-off-instant sampling; final GM verified by hand (8.68 m)."
+  "description": " Regenerated after the review 7B GM fix (BM = Cwp*B^2/(12*Cb*T), Cwp = (1+2Cb)/3) and float-off-instant sampling; final GM verified by hand (8.68 m). Re-derived for review 8A19 (1 m keel blocks, displaced volume): floating draft T = 4e6/(1025*0.8*90*20) = 2.7100 m; the vessel lifts when the water stands block height + T = 3.7100 m; the final level is 1 m above that = 4.7100 m; water pumped in = 200*30*4.7100 - 4e6/1025 = 28260.2 - 3902.4 = 24357.8 m3 -> 4.8716 h at 5000 m3/h; grid step 4.71/12 = 0.3925 m puts levels 0..9 (<= 3.5325 m, draft < T) aground = 10 steps, and the sampled float-off level 3.71 m is step 11 of 14."
 }

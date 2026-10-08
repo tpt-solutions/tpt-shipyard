@@ -217,10 +217,11 @@ fn golden_drydock_flooding_sequence() {
         last.draft_m
     );
 
-    // (3) Float-off water level: draft over the 1 m keel blocks = 3.710 m.
+    // (3) Final water level: draft over the 1 m keel blocks (float-off at
+    //     3.710 m) plus 1 m of clearance = 4.710 m.
     assert!(
-        ((last.water_level_m - (t_hand + 1.0)) / (t_hand + 1.0)).abs() <= 2e-3,
-        "final level {} vs hand {t_hand} + 1 m blocks",
+        ((last.water_level_m - (t_hand + 2.0)) / (t_hand + 2.0)).abs() <= 2e-3,
+        "final level {} vs hand {t_hand} + 1 m blocks + 1 m clearance",
         last.water_level_m
     );
 
@@ -238,7 +239,8 @@ fn golden_drydock_flooding_sequence() {
 
     // (5) Fill-time bracket: the dock must receive at least dock*level -
     // displacement of water, and cannot take more than dock*level:
-    //     3.67 h  <=  total_time  <=  4.452 h.
+    //     4.872 h  <=  total_time  <=  5.652 h (the lower bound is exact:
+    //     the hull displaces 4e6/1025 m3 of the dock).
     let t_min =
         (num(dock_v, "length_m") * num(dock_v, "width_m") * last.water_level_m - w / rho) / rate;
     let t_max = num(dock_v, "length_m") * num(dock_v, "width_m") * last.water_level_m / rate;
