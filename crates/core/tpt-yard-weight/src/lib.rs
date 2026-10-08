@@ -133,6 +133,16 @@ pub enum WeightError {
     /// A weight must be finite and non-negative (as-built updates
     /// especially: a NaN or negative measurement is instrument error).
     InvalidWeight(f64),
+    /// An item's centre of gravity has a NaN or infinite component.
+    InvalidCog(Vector3),
+    /// An item's growth margin is NaN or infinite.
+    InvalidMargin(f64),
+}
+
+/// True when `x` is finite and strictly positive (NaN and +/-inf fail,
+/// which a naive `x <= 0.0` guard would let through).
+fn finite_positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
 }
 
 impl std::fmt::Display for WeightError {
@@ -145,6 +155,16 @@ impl std::fmt::Display for WeightError {
             WeightError::DuplicateItem(id) => write!(f, "duplicate weight item {id}"),
             WeightError::InvalidWeight(w) => {
                 write!(f, "invalid weight {w} (must be finite and >= 0)")
+            }
+            WeightError::InvalidCog(c) => {
+                write!(
+                    f,
+                    "invalid centre of gravity ({}, {}, {}): must be finite",
+                    c.x, c.y, c.z
+                )
+            }
+            WeightError::InvalidMargin(m) => {
+                write!(f, "invalid margin {m} (must be finite)")
             }
         }
     }
@@ -234,6 +254,12 @@ impl WeightModel {
         if !item.weight_kg.is_finite() || item.weight_kg < 0.0 {
             return Err(WeightError::InvalidWeight(item.weight_kg));
         }
+        if !(item.cog.x.is_finite() && item.cog.y.is_finite() && item.cog.z.is_finite()) {
+            return Err(WeightError::InvalidCog(item.cog));
+        }
+        if !item.margin_pct.is_finite() {
+            return Err(WeightError::InvalidMargin(item.margin_pct));
+        }
         if self.items.iter().any(|i| i.id == item.id) {
             return Err(WeightError::DuplicateItem(item.id));
         }
@@ -299,7 +325,7 @@ impl WeightModel {
             moment = moment + i.cog * i.weight_kg;
             total += i.weight_kg;
         }
-        if total <= 0.0 {
+        if !finite_positive(total) {
             return Err(WeightError::EmptyModel);
         }
         Ok(moment / total)
@@ -317,7 +343,7 @@ impl WeightModel {
             moment = moment + i.cog * i.weight_kg;
             total += i.weight_kg;
         }
-        if total <= 0.0 {
+        if !finite_positive(total) {
             return Err(WeightError::EmptyModel);
         }
         Ok(moment / total)
@@ -590,10 +616,16 @@ impl WeightModel {
                 return Err(bad("'margin_pct' must be finite".into()));
             }
             let installed_by = match it.get("installed_by") {
-                Some(Value::Number(n)) if *n >= 0.0 => {
-                    Some(tpt_yard_assembly::ActivityId(*n as u64))
+                None | Some(Value::Null) => None,
+                Some(other) => {
+                    let n = other
+                        .as_u64()
+                        .filter(|n| *n <= tpt_yard_core::MAX_JSON_ID)
+                        .ok_or_else(|| {
+                            bad("'installed_by' must be null or a non-negative integer".into())
+                        })?;
+                    Some(tpt_yard_assembly::ActivityId(n))
                 }
-                _ => None,
             };
             model
                 .add_item(WeightItem {
@@ -991,6 +1023,97 @@ mod tests {
 
     /// Regression (review 7B): a duplicate item id must be rejected — a
     /// silent duplicate double-counts the mass.
+    fn plain_item(id: u64) -> WeightItem {
+        WeightItem {
+            id: ItemId(id),
+            name: "x".into(),
+            group: "g".into(),
+            weight_kg: 10.0,
+            cog: Vector3::new(1.0, 2.0, 3.0),
+            status: ItemStatus::Design,
+            margin_pct: 5.0,
+            installed_by: None,
+        }
+    }
+
+    /// 8A28: non-finite CoG / margin are rejected by `add_item`.
+    #[test]
+    fn add_item_rejects_non_finite_cog_and_margin() {
+        let mut m = WeightModel::new(100.0, Vector3::ZERO);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut it = plain_item(1);
+            it.cog.y = bad;
+            assert!(matches!(m.add_item(it), Err(WeightError::InvalidCog(_))));
+            let mut it = plain_item(1);
+            it.margin_pct = bad;
+            assert!(matches!(m.add_item(it), Err(WeightError::InvalidMargin(_))));
+            let mut it = plain_item(1);
+            it.weight_kg = bad;
+            assert!(matches!(m.add_item(it), Err(WeightError::InvalidWeight(_))));
+        }
+        assert!(m.items.is_empty());
+        m.add_item(plain_item(1)).unwrap();
+    }
+
+    /// 8A28: an invalid `installed_by` is an error, not silently dropped.
+    #[test]
+    fn loader_rejects_invalid_installed_by() {
+        use tpt_yard_core::json::Value;
+        let mut m = WeightModel::new(100.0, Vector3::ZERO);
+        let mut it = plain_item(1);
+        it.installed_by = Some(ActivityId(7));
+        m.add_item(it).unwrap();
+        let good = m.to_json().to_string_compact();
+        assert_eq!(
+            WeightModel::from_json_value(&Value::parse(&good).unwrap())
+                .unwrap()
+                .items[0]
+                .installed_by,
+            Some(ActivityId(7))
+        );
+        for bad in ["\"seven\"", "-1", "7.5", "true", "[7]"] {
+            let text = good.replace("\"installed_by\":7", &format!("\"installed_by\":{bad}"));
+            assert!(
+                WeightModel::from_json_value(&Value::parse(&text).unwrap()).is_err(),
+                "installed_by {bad}"
+            );
+        }
+        // Null / absent still mean "not tracked".
+        let text = good.replace("\"installed_by\":7", "\"installed_by\":null");
+        assert_eq!(
+            WeightModel::from_json_value(&Value::parse(&text).unwrap())
+                .unwrap()
+                .items[0]
+                .installed_by,
+            None
+        );
+    }
+
+    /// 8B13: NaN totals must not read as a healthy CoG.
+    #[test]
+    fn finite_positive_rejects_nan_and_inf() {
+        assert!(finite_positive(1.0));
+        assert!(!finite_positive(0.0));
+        assert!(!finite_positive(-1.0));
+        assert!(!finite_positive(f64::NAN));
+        assert!(!finite_positive(f64::INFINITY));
+        // A model whose only countable mass is NaN (built by field
+        // mutation, bypassing add_item) has no defined CoG.
+        let mut m = WeightModel::new(100.0, Vector3::ZERO);
+        m.add_item(plain_item(1)).unwrap();
+        m.items[0].weight_kg = f64::NAN;
+        assert_eq!(m.centre_of_gravity(), Err(WeightError::EmptyModel));
+        assert_eq!(
+            m.installed_centre_of_gravity(),
+            Err(WeightError::EmptyModel)
+        );
+        m.items[0].status = ItemStatus::Installed;
+        assert_eq!(
+            m.installed_centre_of_gravity(),
+            Err(WeightError::EmptyModel)
+        );
+    }
+
     #[test]
     fn duplicate_item_ids_are_rejected() {
         let mut model = WeightModel::new(100.0, Vector3::ZERO);
