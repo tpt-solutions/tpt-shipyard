@@ -330,3 +330,144 @@ fn discoverability_commands_work() {
     // "sched" suggests schedule, not the nearby schema.
     assert!(stderr(&run(&["sched"])).contains("did you mean 'schedule'"));
 }
+
+/// 8C5: the naval-architecture commands run on the sample data and reject
+/// missing flags as usage errors.
+#[test]
+fn naval_commands_run_on_the_sample_data() {
+    let root = root();
+    let case = root
+        .join("test-data/naval/damage-case.json")
+        .to_string_lossy()
+        .into_owned();
+    let weights = root
+        .join("test-data/naval/girder-weights.csv")
+        .to_string_lossy()
+        .into_owned();
+    let rules = root
+        .join("test-data/rules/example-rule-table.json")
+        .to_string_lossy()
+        .into_owned();
+
+    let t = run(&[
+        "trim",
+        "--loa",
+        "140",
+        "--boa",
+        "22",
+        "--cb",
+        "0.72",
+        "--displacement",
+        "13000",
+        "--lcg",
+        "1.5",
+        "--json",
+    ]);
+    assert!(t.status.success(), "{}", stderr(&t));
+    let doc = tpt_yard_core::json::Value::parse(stdout(&t).trim()).unwrap();
+    assert!((doc.get("lcb_m").and_then(|v| v.as_f64()).unwrap() - 1.5).abs() < 1e-3);
+    assert_eq!(run(&["trim", "--loa", "140"]).status.code(), Some(2));
+    assert_eq!(
+        run(&[
+            "trim",
+            "--loa",
+            "140",
+            "--boa",
+            "22",
+            "--cb",
+            "0.72",
+            "--displacement",
+            "13000",
+            "--lcg",
+            "60"
+        ])
+        .status
+        .code(),
+        Some(3),
+        "an unreachable LCG is a runtime failure"
+    );
+
+    let d = run(&["damage", &case, "--stages", "3", "--json"]);
+    assert!(d.status.success(), "{}", stderr(&d));
+    let doc = tpt_yard_core::json::Value::parse(stdout(&d).trim()).unwrap();
+    let stages = doc.get("stages").and_then(|s| s.as_array()).unwrap();
+    assert_eq!(stages.len(), 3);
+    // The flooding angle (30 deg in the case) bounds every stage's range, so
+    // no stage reports the old unbounded arm.
+    for s in stages {
+        assert!(s.get("gz_max_m").and_then(|v| v.as_f64()).unwrap() < 10.0);
+        assert!(s.get("range_deg").and_then(|v| v.as_f64()).unwrap() <= 30.0 + 1e-9);
+    }
+    // A port list shows as a heel magnitude, not zero.
+    assert!(
+        stages
+            .last()
+            .unwrap()
+            .get("heel_deg")
+            .and_then(|v| v.as_f64())
+            .unwrap()
+            > 1.0
+    );
+
+    let s = run(&[
+        "scantling",
+        "--spacing",
+        "0.7",
+        "--pressure",
+        "80",
+        "--allowable",
+        "160",
+        "--grade",
+        "AH36",
+        "--corrosion",
+        "1.5",
+        "--rules",
+        &rules,
+        "--member",
+        "bottom shell",
+        "--length",
+        "140",
+        "--json",
+    ]);
+    assert!(s.status.success(), "{}", stderr(&s));
+    let doc = tpt_yard_core::json::Value::parse(stdout(&s).trim()).unwrap();
+    assert!(
+        doc.get("required_gross_mm")
+            .and_then(|v| v.as_f64())
+            .unwrap()
+            >= 12.0
+    );
+    assert_eq!(
+        run(&["scantling", "--spacing", "0.7"]).status.code(),
+        Some(2)
+    );
+    assert_eq!(
+        run(&[
+            "scantling",
+            "--spacing",
+            "0.7",
+            "--pressure",
+            "80",
+            "--allowable",
+            "160",
+            "--rules",
+            &rules
+        ])
+        .status
+        .code(),
+        Some(2)
+    );
+
+    let g = run(&[
+        "girder", &weights, "--loa", "140", "--boa", "22", "--cb", "0.72", "--grade", "AH36",
+        "--json",
+    ]);
+    assert!(g.status.success(), "{}", stderr(&g));
+    let doc = tpt_yard_core::json::Value::parse(stdout(&g).trim()).unwrap();
+    assert!(doc.get("required_modulus_m3").is_some());
+    // A tight limit fails the check (exit 1).
+    let tight = run(&[
+        "girder", &weights, "--loa", "140", "--boa", "22", "--cb", "0.72", "--limit", "1000",
+    ]);
+    assert_eq!(tight.status.code(), Some(1), "{}", stderr(&tight));
+}

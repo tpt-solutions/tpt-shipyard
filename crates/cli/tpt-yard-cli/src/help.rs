@@ -29,6 +29,26 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "slice a hull surface mesh (OBJ or STL) into an offsets CSV + stability case",
     ),
     (
+        "trim",
+        "trim --loa M --boa M --cb F --displacement T [--lcg M] [--kg M] [--cwp F] [--json]",
+        "even-keel-plus-trim equilibrium of the prismatic hull for a displacement and LCG",
+    ),
+    (
+        "damage",
+        "damage CASE.json [--flooding-deg DEG] [--stages N] [--json]",
+        "added-weight damage screen with survival inputs and optional flooding stages",
+    ),
+    (
+        "scantling",
+        "scantling --spacing M --pressure KN_M2 --allowable MPA [--grade AH36] [--corrosion MM] [--long-span M --compression MPA] [--rules F.json --member NAME --length M] [--json]",
+        "required plate thickness (bending and buckling), optionally against a rule table",
+    ),
+    (
+        "girder",
+        "girder WEIGHTS.csv --loa M --boa M --cb F [--limit TM] [--grade AH36] [--stations N] [--json]",
+        "still-water bending moment of lumped weights, and the required section modulus",
+    ),
+    (
         "templates",
         "templates [--json]",
         "list the project templates `new` can scaffold",

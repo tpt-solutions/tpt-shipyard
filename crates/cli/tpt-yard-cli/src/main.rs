@@ -35,6 +35,7 @@ mod help;
 mod hulls;
 mod info;
 mod meshhull;
+mod naval;
 mod project;
 mod reports;
 mod sched;
@@ -148,6 +149,10 @@ fn run(args: &[&str], json_mode: bool) -> Result<(), CliError> {
         "pdf-report" => reports::pdf_report(&parsed, json_mode),
         // These three keep their own (already position-independent) parsers;
         // the spec above has validated the command line first.
+        "trim" => naval::trim(&parsed, json_mode),
+        "damage" => naval::damage(&parsed, json_mode),
+        "scantling" => naval::scantling(&parsed, json_mode),
+        "girder" => naval::girder(&parsed, json_mode),
         "templates" => info::templates(json_mode),
         "schema" => info::schema(&parsed),
         "explain" => info::explain(&parsed),

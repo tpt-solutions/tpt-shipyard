@@ -1,0 +1,9 @@
+{
+  "vessel": "Container ship 1400 TEU (prismatic damage screen)",
+  "hull": { "loa_m": 140.0, "boa_m": 22.0, "cb": 0.72, "cwp": 0.85, "depth_m": 12.0 },
+  "loading": { "displacement_t": 13000.0, "lcg_m": 0.0, "kg_m": 8.0, "free_surface_moment_tm": 0.0 },
+  "compartments": [
+    { "name": "DB tank 3 P", "volume_m3": 400.0, "x_m": 10.0, "y_m": -6.0, "z_m": 1.0, "free_surface_moment_tm": 300.0 }
+  ],
+  "flooding_angle_deg": 30.0
+}

@@ -325,7 +325,7 @@ impl crate::HullForm {
                     &scaled,
                 )
                 .ok_or(crate::ProbabilisticError::UnsolvedDamage)?;
-            let theta_e = damaged.list_angle_deg.max(0.0);
+            let theta_e = damaged.list_angle_deg.abs();
             let (gz_max, range, theta_v) =
                 self.gz_scan(damaged.mean_draft_m, damaged.gm_m, theta_e);
             stages.push(crate::FloodStage {

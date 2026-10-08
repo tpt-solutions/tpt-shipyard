@@ -378,6 +378,12 @@ pub fn combined_cargo_index(deepest: f64, partial: f64, light: f64) -> f64 {
     0.4 * deepest + 0.4 * partial + 0.2 * light
 }
 
+/// Where an unlimited damaged GZ scan stops, degrees. The wall-sided arm
+/// grows without bound towards 90 degrees (`tan^2`), so an unlimited scan is
+/// an upper bound that is cut off at 80; give the downflooding angle for a
+/// meaningful range.
+pub(crate) const UNLIMITED_SCAN_DEG: f64 = 80.0;
+
 /// The Reg. 7-2 survival inputs recovered from a damaged GZ scan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DamagedSurvivability {
@@ -466,7 +472,7 @@ impl HullForm {
             damaged.mean_draft_m,
             damaged.gm_m,
             theta_e,
-            flooding_angle_deg.unwrap_or(90.0),
+            flooding_angle_deg.unwrap_or(UNLIMITED_SCAN_DEG),
         );
         let s = s_factor_cargo(theta_e, gz_max, range);
         Ok(DamagedSurvivability {
@@ -484,7 +490,7 @@ impl HullForm {
     /// rebuilds as `GM sin(phi) + BM tan^2(phi) sin(phi) / 2`. A
     /// non-positive GM gives `(0, 0, theta_e)`.
     pub(crate) fn gz_scan(&self, mean_draft_m: f64, gm: f64, theta_e_deg: f64) -> (f64, f64, f64) {
-        self.gz_scan_to(mean_draft_m, gm, theta_e_deg, 90.0)
+        self.gz_scan_to(mean_draft_m, gm, theta_e_deg, UNLIMITED_SCAN_DEG)
     }
 
     /// [`Self::gz_scan`] ending at `limit_deg` (the downflooding angle):
@@ -578,6 +584,40 @@ impl HullForm {
         compartments: &[DamageCompartment],
         n_stages: u32,
     ) -> Result<Vec<FloodStage>, ProbabilisticError> {
+        self.damage_stages_with_flooding(
+            displacement_t,
+            lcg_from_midship_m,
+            kg_m,
+            free_surface_moment_tm,
+            compartments,
+            n_stages,
+            None,
+        )
+    }
+
+    /// [`Self::damage_stages`] with the downflooding angle ending each
+    /// stage's righting-arm scan (`None`: the unlimited upper-bound scan).
+    /// A port list is reported by magnitude; the previous version clamped it
+    /// to zero.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::damage_stages`], plus [`ProbabilisticError::UnsolvedDamage`]
+    /// for a non-positive or non-finite flooding angle.
+    #[allow(clippy::too_many_arguments)]
+    pub fn damage_stages_with_flooding(
+        &self,
+        displacement_t: f64,
+        lcg_from_midship_m: f64,
+        kg_m: f64,
+        free_surface_moment_tm: f64,
+        compartments: &[DamageCompartment],
+        n_stages: u32,
+        flooding_angle_deg: Option<f64>,
+    ) -> Result<Vec<FloodStage>, ProbabilisticError> {
+        if flooding_angle_deg.is_some_and(|f| !f.is_finite() || f <= 0.0) {
+            return Err(ProbabilisticError::UnsolvedDamage);
+        }
         if n_stages == 0 {
             return Err(ProbabilisticError::InvalidStageCount);
         }
@@ -602,9 +642,13 @@ impl HullForm {
                     &scaled,
                 )
                 .ok_or(ProbabilisticError::UnsolvedDamage)?;
-            let theta_e = damaged.list_angle_deg.max(0.0);
-            let (gz_max, range, theta_v) =
-                self.gz_scan(damaged.mean_draft_m, damaged.gm_m, theta_e);
+            let theta_e = damaged.list_angle_deg.abs();
+            let (gz_max, range, theta_v) = self.gz_scan_to(
+                damaged.mean_draft_m,
+                damaged.gm_m,
+                theta_e,
+                flooding_angle_deg.unwrap_or(UNLIMITED_SCAN_DEG),
+            );
             stages.push(FloodStage {
                 fraction,
                 displacement_t: damaged.displacement_t,
@@ -874,7 +918,7 @@ mod tests {
             .damage_stability(30_000.0, 0.0, 9.0, 200.0, &compartments)
             .expect("final stage solves");
         assert!((final_stage.mean_draft_m - single.mean_draft_m).abs() < 1e-12);
-        assert!((final_stage.heel_deg - single.list_angle_deg.max(0.0)).abs() < 1e-12);
+        assert!((final_stage.heel_deg - single.list_angle_deg.abs()).abs() < 1e-12);
         assert!((final_stage.gm_m - single.gm_m).abs() < 1e-12);
         let surv = hull
             .damaged_survivability_cargo(30_000.0, 0.0, 9.0, 200.0, &compartments)
@@ -922,7 +966,7 @@ mod tests {
         let open = hull
             .damaged_survivability_cargo(13_000.0, 0.0, 8.0, 0.0, &comps)
             .unwrap();
-        assert!(open.range_deg > 80.0, "{}", open.range_deg);
+        assert!(open.range_deg > 70.0, "{}", open.range_deg);
         let limited = hull
             .damaged_survivability_cargo_with_flooding(13_000.0, 0.0, 8.0, 0.0, &comps, Some(25.0))
             .unwrap();
