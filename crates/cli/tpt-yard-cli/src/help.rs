@@ -29,6 +29,31 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
         "slice a hull surface mesh (OBJ or STL) into an offsets CSV + stability case",
     ),
     (
+        "templates",
+        "templates [--json]",
+        "list the project templates `new` can scaffold",
+    ),
+    (
+        "schema",
+        "schema [NAME]",
+        "print an embedded JSON schema (no name lists them)",
+    ),
+    (
+        "explain",
+        "explain [TOPIC]",
+        "what a check means and which clause it comes from (no topic lists them)",
+    ),
+    (
+        "completions",
+        "completions <bash|zsh|fish|powershell>",
+        "print a shell completion script",
+    ),
+    (
+        "doctor",
+        "doctor [--json]",
+        "show the version and verify the embedded data",
+    ),
+    (
         "schedule",
         "schedule FILE.json [--limit kind=value]... [--json]",
         "critical path and resource levelling for a project's activities",
@@ -94,6 +119,16 @@ pub fn suggest(unknown: &str) -> Option<&'static str> {
     // An empty or tiny string is a prefix of everything: no useful hint.
     if unknown.chars().count() < 2 {
         return None;
+    }
+    // A prefix of exactly one command is the best guess ("sched" is
+    // "schedule", not the nearby "schema").
+    let by_prefix: Vec<&str> = COMMANDS
+        .iter()
+        .map(|(name, _, _)| *name)
+        .filter(|name| name.starts_with(unknown))
+        .collect();
+    if let [only] = by_prefix.as_slice() {
+        return Some(only);
     }
     COMMANDS
         .iter()

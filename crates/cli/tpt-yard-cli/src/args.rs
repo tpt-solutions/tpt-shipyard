@@ -93,6 +93,46 @@ const NONE: &[&str] = &[];
 /// Every command's spec (the single source for flag validation).
 pub const SPECS: &[Spec] = &[
     Spec {
+        name: "templates",
+        positionals: &[],
+        optional_positionals: 0,
+        values: NONE,
+        repeatable: NONE,
+        switches: NONE,
+    },
+    Spec {
+        name: "schema",
+        positionals: &["NAME"],
+        optional_positionals: 1,
+        values: NONE,
+        repeatable: NONE,
+        switches: NONE,
+    },
+    Spec {
+        name: "explain",
+        positionals: &["TOPIC"],
+        optional_positionals: 1,
+        values: NONE,
+        repeatable: NONE,
+        switches: NONE,
+    },
+    Spec {
+        name: "completions",
+        positionals: &["SHELL"],
+        optional_positionals: 0,
+        values: NONE,
+        repeatable: NONE,
+        switches: NONE,
+    },
+    Spec {
+        name: "doctor",
+        positionals: &[],
+        optional_positionals: 0,
+        values: NONE,
+        repeatable: NONE,
+        switches: NONE,
+    },
+    Spec {
         name: "validate",
         positionals: &["FILE"],
         optional_positionals: 0,

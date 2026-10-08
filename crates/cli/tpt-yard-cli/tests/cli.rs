@@ -298,3 +298,35 @@ fn strict_failures_exit_one_and_outputs_are_protected() {
     let imo = doc.get("imo_2008").expect("imo_2008");
     assert!(imo.get("area_30_to_40_deg_m_rad").is_some() && imo.get("gz_at_30_deg_m").is_some());
 }
+
+/// 8C4: the discoverability commands work, print valid output and reject bad
+/// names with a usage error.
+#[test]
+fn discoverability_commands_work() {
+    let t = run(&["templates", "--json"]);
+    assert!(
+        t.status.success() && parses_as_json(&stdout(&t)),
+        "{}",
+        stdout(&t)
+    );
+    assert!(stdout(&run(&["templates"])).contains("container-ship"));
+    let s = run(&["schema", "stability-case"]);
+    assert!(s.status.success() && parses_as_json(&stdout(&s)));
+    assert!(stdout(&run(&["schema"])).contains("scantling-rule-table"));
+    assert_eq!(run(&["schema", "nope"]).status.code(), Some(2));
+    let e = run(&["explain", "imo-gm"]);
+    assert!(e.status.success() && stdout(&e).contains("0.15"));
+    assert_eq!(run(&["explain", "nope"]).status.code(), Some(2));
+    for shell in ["bash", "zsh", "fish", "powershell"] {
+        let c = run(&["completions", shell]);
+        assert!(c.status.success(), "{shell}");
+        assert!(stdout(&c).contains("stability"), "{shell}");
+    }
+    assert_eq!(run(&["completions", "csh"]).status.code(), Some(2));
+    let d = run(&["doctor", "--json"]);
+    assert!(d.status.success() && parses_as_json(&stdout(&d)));
+    // A new template name is accepted by `new` (one source of truth).
+    assert!(run(&["new", "submarine"]).status.success());
+    // "sched" suggests schedule, not the nearby schema.
+    assert!(stderr(&run(&["sched"])).contains("did you mean 'schedule'"));
+}

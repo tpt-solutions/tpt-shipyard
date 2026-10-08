@@ -33,6 +33,7 @@ mod args;
 mod export_cmd;
 mod help;
 mod hulls;
+mod info;
 mod meshhull;
 mod project;
 mod reports;
@@ -147,6 +148,11 @@ fn run(args: &[&str], json_mode: bool) -> Result<(), CliError> {
         "pdf-report" => reports::pdf_report(&parsed, json_mode),
         // These three keep their own (already position-independent) parsers;
         // the spec above has validated the command line first.
+        "templates" => info::templates(json_mode),
+        "schema" => info::schema(&parsed),
+        "explain" => info::explain(&parsed),
+        "completions" => info::completions(&parsed),
+        "doctor" => info::doctor(json_mode),
         "stability" => stability::run(rest, json_mode).map_err(CliError::from),
         "new-hull" => hulls::run(rest, json_mode).map_err(CliError::from),
         "import-hull" => meshhull::run(rest, json_mode).map_err(CliError::from),
