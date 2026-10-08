@@ -139,24 +139,37 @@ impl fmt::Display for DockError {
 impl std::error::Error for DockError {}
 
 const RHO_SEA: f64 = 1025.0; // kg/m³
+/// Default height of the keel blocks the vessel sits on, m. The flooding
+/// sequence and the keel-reaction distribution both use it unless a yard
+/// passes its own block height.
+pub const DEFAULT_KEEL_BLOCK_HEIGHT_M: f64 = 1.0;
 /// Minimum GM once afloat (class screening value), m.
 pub const MIN_GM_M: f64 = 0.15;
 
 impl Drydock {
-    /// Water volume in the dock at a given level, m³.
+    /// Water volume of the *empty* dock at a given level, m³ (the vessel's
+    /// displaced volume is not subtracted; see
+    /// [`water_volume_with_vessel_m3`](Self::water_volume_with_vessel_m3)).
     pub fn water_volume_m3(&self, level_m: f64) -> f64 {
         self.length_m * self.width_m * level_m.min(self.depth_m).max(0.0)
     }
 
+    /// Water actually pumped in to reach `level_m` with a vessel of
+    /// `displaced_mass_kg` standing in the dock: the dock volume up to the
+    /// level minus the volume the hull displaces, m³.
+    pub fn water_volume_with_vessel_m3(&self, level_m: f64, displaced_mass_kg: f64) -> f64 {
+        (self.water_volume_m3(level_m) - displaced_mass_kg.max(0.0) / RHO_SEA).max(0.0)
+    }
+
     /// Vessel draft when the dock water stands at `level_m` above the dock
-    /// floor (keel assumed at the floor; docking blocks neglected).
+    /// floor with the keel on blocks `block_height_m` high.
     ///
-    /// While aground, draft = level. Afloat, the draft solves the
-    /// displacement equation for the launch weight:
-    /// `d = W / (ρ · C_b · L · B)`.
-    fn draft_at(&self, vessel: &DockedVessel, level_m: f64) -> f64 {
+    /// Aground the immersed draft is the water above the keel line,
+    /// `level - block height` (zero below the keel). Afloat it is capped at
+    /// the displacement draft `d = W / (ρ · C_b · L · B)`.
+    fn draft_at(&self, vessel: &DockedVessel, level_m: f64, block_height_m: f64) -> f64 {
         let floating_draft = floating_draft_m(vessel);
-        level_m.min(floating_draft)
+        (level_m - block_height_m).max(0.0).min(floating_draft)
     }
 
     /// Computes the level-by-level flooding sequence.
@@ -169,37 +182,53 @@ impl Drydock {
         vessel: &DockedVessel,
         flood_rate_m3_hr: f64,
     ) -> Result<FloodingSequence, DockError> {
-        if flood_rate_m3_hr <= 0.0 {
+        self.flooding_sequence_with_blocks(vessel, flood_rate_m3_hr, DEFAULT_KEEL_BLOCK_HEIGHT_M)
+    }
+
+    /// As [`flooding_sequence`](Self::flooding_sequence) with an explicit
+    /// keel-block height, m: the vessel floats only once the water stands
+    /// `block_height_m` plus the floating draft above the dock floor, and
+    /// the same height drives [`keel_reaction_distribution_with_blocks`].
+    ///
+    /// # Errors
+    ///
+    /// [`DockError`] for invalid inputs (including a negative or non-finite
+    /// block height) or a vessel that cannot float out.
+    pub fn flooding_sequence_with_blocks(
+        &self,
+        vessel: &DockedVessel,
+        flood_rate_m3_hr: f64,
+        block_height_m: f64,
+    ) -> Result<FloodingSequence, DockError> {
+        if !flood_rate_m3_hr.is_finite() || flood_rate_m3_hr <= 0.0 {
             return Err(DockError::InvalidFloodRate);
         }
-        if vessel.launch_weight_kg <= 0.0
-            || vessel.length_m <= 0.0
-            || vessel.breadth_m <= 0.0
-            || vessel.block_coefficient <= 0.0
-        {
+        if !valid_vessel(vessel) || !block_height_m.is_finite() || block_height_m < 0.0 {
             return Err(DockError::InvalidVessel);
         }
         let floating_draft = floating_draft_m(vessel);
         if vessel.breadth_m > self.width_m
             || vessel.length_m > self.length_m
-            || floating_draft + 0.5 > self.depth_m
+            || block_height_m + floating_draft + 0.5 > self.depth_m
         {
             return Err(DockError::VesselDoesNotFit);
         }
 
-        // Level schedule: 0 → float-off level → floating_draft + under-keel
-        // clearance → (dock depth available). ~12 steps minimum, with the
-        // exact float-off instant (buoyancy = weight, keel reaction = 0)
-        // always sampled — the grid on its own can straddle the one level
-        // that decides whether the float-out is safe.
-        let final_level = (floating_draft + 1.0).min(self.depth_m);
+        // Level schedule: 0 → float-off level (block height + floating
+        // draft) → 1 m above it (or the dock depth). ~12 steps minimum,
+        // with the exact float-off instant (buoyancy = weight, keel
+        // reaction = 0) always sampled — the grid on its own can straddle
+        // the one level that decides whether the float-out is safe.
+        let float_off_level = block_height_m + floating_draft;
+        let final_level = (float_off_level + 1.0).min(self.depth_m);
         let n_levels = 12;
         let mut levels: Vec<f64> = (0..=n_levels)
             .map(|i| final_level * i as f64 / n_levels as f64)
             .collect();
-        if floating_draft < final_level && levels.iter().all(|&l| (l - floating_draft).abs() > 1e-9)
+        if float_off_level < final_level
+            && levels.iter().all(|&l| (l - float_off_level).abs() > 1e-9)
         {
-            levels.push(floating_draft);
+            levels.push(float_off_level);
             levels.sort_by(f64::total_cmp);
         }
         let mut steps = Vec::with_capacity(levels.len());
@@ -208,7 +237,7 @@ impl Drydock {
         let mut total_hours = 0.0;
 
         for &level in &levels {
-            let draft = self.draft_at(vessel, level);
+            let draft = self.draft_at(vessel, level, block_height_m);
             let displaced = displaced_mass_kg(vessel, draft);
             let aground = displaced < vessel.launch_weight_kg - 1.0;
 
@@ -236,7 +265,9 @@ impl Drydock {
                 stable_at_every_level = false;
             }
 
-            let volume = self.water_volume_m3(level);
+            // Water pumped in = dock volume to the level minus the volume
+            // the hull displaces at this draft.
+            let volume = self.water_volume_with_vessel_m3(level, displaced);
             let hours = volume / flood_rate_m3_hr;
             let elapsed = hours - total_hours;
             total_hours = hours;
@@ -258,6 +289,17 @@ impl Drydock {
             min_gm_m: min_gm,
         })
     }
+}
+
+fn valid_vessel(vessel: &DockedVessel) -> bool {
+    [
+        vessel.launch_weight_kg,
+        vessel.length_m,
+        vessel.breadth_m,
+        vessel.block_coefficient,
+    ]
+    .iter()
+    .all(|v| v.is_finite() && *v > 0.0)
 }
 
 /// Draft at which the vessel floats at its launch weight, m.
@@ -478,18 +520,47 @@ pub fn keel_reaction_distribution(
     water_level_m: f64,
     n_blocks: usize,
 ) -> KeelReactions {
-    let ballast: f64 = vessel
+    keel_reaction_distribution_with_blocks(
+        vessel,
+        fills,
+        water_level_m,
+        n_blocks,
+        DEFAULT_KEEL_BLOCK_HEIGHT_M,
+    )
+}
+
+/// As [`keel_reaction_distribution`] with an explicit keel-block height, m
+/// (use the same value as
+/// [`Drydock::flooding_sequence_with_blocks`] so the two agree on when the
+/// vessel lifts off). The ballast fills also shift the reaction centroid:
+/// each tank's mass acts at its `x_from_midship_m`.
+pub fn keel_reaction_distribution_with_blocks(
+    vessel: &DockedVessel,
+    fills: &[f64],
+    water_level_m: f64,
+    n_blocks: usize,
+    block_height_m: f64,
+) -> KeelReactions {
+    let mut ballast = 0.0;
+    let mut ballast_moment = 0.0; // kg·m about midship
+    for (t, f) in vessel
         .ballast_tanks
         .iter()
         .zip(fills.iter().chain(std::iter::repeat(&0.0)))
-        .map(|(t, f)| RHO_SEA * t.volume_m3 * f)
-        .sum();
+    {
+        let m = RHO_SEA * t.volume_m3 * f;
+        ballast += m;
+        ballast_moment += m * t.x_from_midship_m;
+    }
     let w = vessel.launch_weight_kg + ballast;
-    // While aground the keel sits 1 m over the dock floor on the blocks;
-    // the immersed draft is the water level over the keel line, capped by
-    // the equilibrium draft (a level above float-off cannot immerse more).
+    // While aground the keel sits `block_height_m` over the dock floor on
+    // the blocks; the immersed draft is the water level over the keel
+    // line, capped by the equilibrium draft (a level above float-off
+    // cannot immerse more).
     let floating = w / (RHO_SEA * vessel.block_coefficient * vessel.length_m * vessel.breadth_m);
-    let draft = (water_level_m - 1.0).min(floating).max(0.0);
+    let draft = (water_level_m - block_height_m.max(0.0))
+        .min(floating)
+        .max(0.0);
     let displaced = displaced_mass_kg(vessel, draft).min(w);
     let r_kn = (w - displaced) * G_ACC / 1000.0;
     if r_kn <= 1e-9 || n_blocks == 0 {
@@ -501,8 +572,9 @@ pub fn keel_reaction_distribution(
         };
     }
     // Moment balance about midship (buoyancy centroid at 0 in the
-    // prismatic model).
-    let x_r = w * vessel.lcg_from_midship_m / (w - displaced);
+    // prismatic model): vessel + ballast moments over the net reaction.
+    let x_r =
+        (vessel.launch_weight_kg * vessel.lcg_from_midship_m + ballast_moment) / (w - displaced);
     let half = vessel.length_m / 2.0;
     let e = (x_r / half).clamp(-1.0, 1.0);
     // p(-1) = R/2 (1 - 3e) goes negative once |x_R| > L/6.
@@ -551,6 +623,11 @@ pub fn keel_reaction_distribution(
 /// `B²/(12·d)` ignores the block coefficient and overstates BM for full
 /// hull forms.)
 pub fn gm_m(vessel: &DockedVessel, draft_m: f64) -> f64 {
+    // OPEN QUESTION (not resolved here): the BM below scales with Cwp
+    // (BM = Cwp B^2 / (12 Cb d)), whereas the common form BM = I_T / V with
+    // I_T = k Cwp^2 L B^3 and V = Cb L B d has a Cwp^2 dependence. Which
+    // coefficient convention the project wants is undecided, so the code is
+    // deliberately left as is; goldens pin the current form.
     let d = draft_m.max(1e-6);
     let kb = d / 2.0;
     let cwp = (1.0 + 2.0 * vessel.block_coefficient) / 3.0;
@@ -652,14 +729,16 @@ mod tests {
         assert!((last.displaced_mass_kg - 6_000_000.0).abs() < 1.0);
         assert!(seq.total_time_hours > 0.0);
         // Elapsed hours are consistent with the dock volume.
-        let final_volume = dock().water_volume_m3(seq.steps.last().unwrap().water_level_m);
+        // (the dock volume less the hull's displaced volume, 6e6/1025 m3).
+        let final_volume =
+            dock().water_volume_m3(seq.steps.last().unwrap().water_level_m) - 6_000_000.0 / 1025.0;
         assert!((seq.total_time_hours - final_volume / 5_000.0).abs() < 1e-9);
-        // The float-off instant (water level = floating draft) is sampled
-        // explicitly: buoyancy carries the full weight, keel reaction gone.
+        // The float-off instant (water level = block height + floating
+        // draft) is sampled explicitly: buoyancy carries the full weight, keel reaction gone.
         let float_off = seq
             .steps
             .iter()
-            .find(|s| (s.water_level_m - floating_draft_m(&barge())).abs() < 1e-9)
+            .find(|s| (s.water_level_m - (floating_draft_m(&barge()) + 1.0)).abs() < 1e-9)
             .expect("float-off instant must be sampled");
         assert!((float_off.displaced_mass_kg - 6_000_000.0).abs() < 1.0);
         assert!(float_off.gm_m.is_some(), "GM judged at float-off");
@@ -814,6 +893,111 @@ mod tests {
             dock().flooding_sequence(&v, 100.0),
             Err(DockError::InvalidVessel)
         );
+    }
+
+    /// Regression (8A19): the vessel floats only once the water covers the
+    /// keel blocks too. Barge: draft 2.2358 m; on 1 m blocks it floats at
+    /// 3.2358 m; on 2 m blocks it is still aground at level 3.5 m (draft
+    /// 1.5 m, displacement 1025*0.85*140*22*1.5 = 4.025e6 kg < 6e6 kg) and
+    /// floats at 4.2358 m. (Before the fix the draft was `min(level,
+    /// floating)`: afloat already at level 2.2358.)
+    #[test]
+    fn float_off_level_includes_the_block_height() {
+        let v = barge();
+        let d = floating_draft_m(&v);
+        let seq = dock().flooding_sequence(&v, 5_000.0).unwrap();
+        let float_off = seq
+            .steps
+            .iter()
+            .find(|s| (s.water_level_m - (d + 1.0)).abs() < 1e-9)
+            .expect("float-off sampled at block + draft");
+        assert!(float_off.gm_m.is_some());
+        // Every sampled level below it is aground.
+        assert!(seq
+            .steps
+            .iter()
+            .filter(|s| s.water_level_m < d + 1.0 - 1e-9)
+            .all(|s| s.gm_m.is_none()));
+        // A level between the floating draft and block + draft is aground.
+        let mid = seq
+            .steps
+            .iter()
+            .find(|s| s.water_level_m > d + 0.1 && s.water_level_m < d + 0.9)
+            .unwrap();
+        assert!(mid.gm_m.is_none());
+        assert!((mid.draft_m - (mid.water_level_m - 1.0)).abs() < 1e-9);
+
+        // Taller blocks (2 m): float-off 1 m higher.
+        let seq2 = dock()
+            .flooding_sequence_with_blocks(&v, 5_000.0, 2.0)
+            .unwrap();
+        assert!(seq2
+            .steps
+            .iter()
+            .any(|s| (s.water_level_m - (d + 2.0)).abs() < 1e-9 && s.gm_m.is_some()));
+        let at_3_5 = seq2
+            .steps
+            .iter()
+            .find(|s| s.water_level_m > 3.4 && s.water_level_m < 3.7)
+            .unwrap();
+        assert!(at_3_5.gm_m.is_none(), "still aground on 2 m blocks");
+        // Blocks plus draft too deep for the dock.
+        assert_eq!(
+            dock().flooding_sequence_with_blocks(&v, 5_000.0, 8.0),
+            Err(DockError::VesselDoesNotFit)
+        );
+    }
+
+    /// Regression (8A19): water pumped in is the dock volume less the
+    /// displaced volume. Afloat barge, final level 4.2358 m:
+    /// 200*30*4.2358 - 6e6/1025 = 25414.9 - 5853.7 = 19561.2 m3 -> 3.912 h
+    /// at 5000 m3/h (the empty-dock figure ignored the hull).
+    #[test]
+    fn flooding_time_subtracts_displaced_volume() {
+        let seq = dock().flooding_sequence(&barge(), 5_000.0).unwrap();
+        let last = seq.steps.last().unwrap();
+        let empty_dock_hours = 200.0 * 30.0 * last.water_level_m / 5_000.0;
+        assert!(
+            (empty_dock_hours - seq.total_time_hours - 6_000_000.0 / 1025.0 / 5_000.0).abs() < 1e-9
+        );
+        assert!((seq.total_time_hours - 3.9122).abs() < 1e-3);
+        assert!(
+            (dock().water_volume_with_vessel_m3(4.0, 1_025_000.0) - (24_000.0 - 1_000.0)).abs()
+                < 1e-9
+        );
+    }
+
+    /// Regression (8A19): keel-block height is passed through and the
+    /// ballast moment shifts the reaction centroid. Barge L 140, B 22, Cb
+    /// 0.85, 6e6 kg. At level 3.0 on 2 m blocks the draft is 1.0 m ->
+    /// displaced 1025*0.85*140*22 = 2 683 450 kg -> R = 3 316 550 * 9.81 /
+    /// 1000 = 32 535.36 kN (on the default 1 m blocks: draft 2.0 m ->
+    /// 6 210.7 kN). A 1000 m3 tank filled at x = +35 m adds 1.025e6 kg:
+    /// x_R = 1.025e6 * 35 / 7.025e6 = 5.1068 m (aground, level 0), and the
+    /// n = 9 midpoint centroid is x_R * (1 - 1/81) = 5.0437 m.
+    #[test]
+    fn keel_reactions_use_block_height_and_ballast_moment() {
+        let v = barge();
+        let r2 = keel_reaction_distribution_with_blocks(&v, &[], 3.0, 9, 2.0);
+        assert!((r2.total_kn - 32_535.36).abs() < 0.1, "{}", r2.total_kn);
+        let r1 = keel_reaction_distribution(&v, &[], 3.0, 9);
+        assert!((r1.total_kn - 6_210.7).abs() < 0.1, "{}", r1.total_kn);
+
+        let mut vb = barge();
+        vb.ballast_tanks = vec![BallastTank {
+            name: "FP WBT".into(),
+            volume_m3: 1000.0,
+            x_from_midship_m: 35.0,
+        }];
+        let r = keel_reaction_distribution(&vb, &[1.0], 0.0, 9);
+        assert!(
+            (r.centroid_from_midship_m - 5.0437).abs() < 1e-3,
+            "{}",
+            r.centroid_from_midship_m
+        );
+        // Empty tank: no shift.
+        let r0 = keel_reaction_distribution(&vb, &[0.0], 0.0, 9);
+        assert!(r0.centroid_from_midship_m.abs() < 1e-9);
     }
 
     #[test]
