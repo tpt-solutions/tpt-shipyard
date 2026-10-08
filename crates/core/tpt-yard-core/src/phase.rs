@@ -403,6 +403,35 @@ pub enum ResourceKind {
     Transport,
 }
 
+impl ResourceKind {
+    /// Stable serialized name (part of the wire format; do not rename).
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Crane => "Crane",
+            Self::Workshop => "Workshop",
+            Self::Drydock => "Drydock",
+            Self::WeldingStation => "WeldingStation",
+            Self::Robot => "Robot",
+            Self::Crew => "Crew",
+            Self::Transport => "Transport",
+        }
+    }
+
+    /// Parses a kind from its stable serialized name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "Crane" => Self::Crane,
+            "Workshop" => Self::Workshop,
+            "Drydock" => Self::Drydock,
+            "WeldingStation" => Self::WeldingStation,
+            "Robot" => Self::Robot,
+            "Crew" => Self::Crew,
+            "Transport" => Self::Transport,
+            _ => return None,
+        })
+    }
+}
+
 /// A unit of work in the build plan.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AssemblyActivity {
@@ -474,7 +503,7 @@ impl AssemblyActivity {
                         .map(|r| {
                             Value::Object(vec![
                                 ("name".into(), Value::String(r.name.clone())),
-                                ("kind".into(), Value::String(format!("{:?}", r.kind))),
+                                ("kind".into(), Value::String(r.kind.name().to_string())),
                                 ("capacity".into(), Value::Number(r.capacity)),
                             ])
                         })
@@ -533,16 +562,8 @@ impl AssemblyActivity {
                 .ok_or_else(|| bad("missing 'kind'".into()))?
                 .as_str()
                 .ok_or_else(|| bad("'kind' must be a string".into()))?;
-            let kind = match kind_str {
-                "Crane" => ResourceKind::Crane,
-                "Workshop" => ResourceKind::Workshop,
-                "Drydock" => ResourceKind::Drydock,
-                "WeldingStation" => ResourceKind::WeldingStation,
-                "Robot" => ResourceKind::Robot,
-                "Crew" => ResourceKind::Crew,
-                "Transport" => ResourceKind::Transport,
-                other => return Err(bad(format!("unknown resource kind '{other}'"))),
-            };
+            let kind = ResourceKind::from_name(kind_str)
+                .ok_or_else(|| bad(format!("unknown resource kind '{kind_str}'")))?;
             let capacity = r
                 .get("capacity")
                 .ok_or_else(|| bad("missing 'capacity'".into()))?
@@ -585,6 +606,14 @@ pub enum StructuralState {
 }
 
 /// Weight snapshot of a phase: design expectation vs installed reality.
+///
+/// This is the *plan-time* record stored with the project. The digital twin
+/// does not rewrite it as activities complete: as-built weights live in the
+/// twin's `WeightModel` (the single source of truth), which may legitimately
+/// exceed a phase's design weight, whereas [`VesselProject::validate`]
+/// requires `installed_kg <= design_kg` here.
+///
+/// [`VesselProject::validate`]: crate::VesselProject::validate
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct WeightState {
     /// Design weight of everything in this phase, kg.
@@ -602,7 +631,8 @@ pub struct BuildPhase {
     pub name: String,
     /// Activities of this phase, in planned execution order.
     pub activities: Vec<AssemblyActivity>,
-    /// Structural state reached when the phase completes.
+    /// Structural state reached when the phase completes (a plan target; the
+    /// twin does not update it as activities finish).
     pub structural_state: StructuralState,
     /// Weight bookkeeping for the phase.
     pub weight_state: WeightState,

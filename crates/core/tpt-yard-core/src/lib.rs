@@ -63,6 +63,15 @@ pub use tpt_yard_assembly::{ActivityId, ActivityStatus};
 
 use std::fmt;
 
+/// True when `x` is finite and strictly positive (rejects NaN and +/-inf,
+/// which slip through naive `x <= 0.0` guards).
+pub(crate) fn finite_positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
+/// Largest id that survives the `f64` JSON number representation exactly.
+pub const MAX_JSON_ID: u64 = 1 << 53;
+
 /// Errors produced when (de)serializing core types.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CoreError {

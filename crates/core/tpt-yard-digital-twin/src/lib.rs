@@ -56,6 +56,12 @@ use tpt_yard_core::phase::AssemblyActivity;
 use tpt_yard_core::{Geometry3D, MassProperties, PhaseId, Vector3, VesselProject};
 use tpt_yard_weight::{ItemStatus, WeightError, WeightModel};
 
+/// True when `x` is finite and strictly positive (NaN and +/-inf fail, which
+/// naive `x <= 0.0` guards let through).
+fn finite_positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
 /// How the incomplete structure is supported during construction.
 ///
 /// The twin uses this to verify at every phase that the *partial* structure
@@ -559,6 +565,14 @@ impl DigitalTwin {
         let mut reactions: Vec<(String, f64)> = Vec::new();
         let mut margin = 0.0;
 
+        // NaN/inf compare false against every threshold below and would
+        // otherwise slide through as "passed".
+        if !weight_kg.is_finite() || !(cog.x.is_finite() && cog.y.is_finite() && cog.z.is_finite())
+        {
+            notes.push("non-finite weight or centre of gravity".into());
+            passed = false;
+        }
+
         match &self.support_condition {
             SupportCondition::KeelBlocks { positions } if positions.len() >= 2 => {
                 let mut xs: Vec<f64> = positions.iter().map(|p| p.x).collect();
@@ -566,8 +580,8 @@ impl DigitalTwin {
                 let aft = xs[0];
                 let fore = xs[xs.len() - 1];
                 let span = fore - aft;
-                if span <= 0.0 {
-                    notes.push("degenerate support span".into());
+                if !finite_positive(span) {
+                    notes.push("degenerate or non-finite support span".into());
                     passed = false;
                 } else if weight_kg > 0.0 {
                     // Rigid beam on end supports: reactions from statics.
@@ -612,7 +626,10 @@ impl DigitalTwin {
                     (*fore_poppet_x, *aft_way_x)
                 };
                 let span = fore - aft;
-                if span > 0.0 && weight_kg > 0.0 {
+                if !aft_way_x.is_finite() || !fore_poppet_x.is_finite() {
+                    notes.push("non-finite slipway positions".into());
+                    passed = false;
+                } else if span > 0.0 && weight_kg > 0.0 {
                     margin = (cog.x - aft).min(fore - cog.x) / span;
                     if cog.x < aft || cog.x > fore {
                         passed = false;
@@ -713,6 +730,45 @@ impl DigitalTwin {
             })
         };
         let cog = Vector3::new(cog_comp(0)?, cog_comp(1)?, cog_comp(2)?);
+        if !(cog.x.is_finite() && cog.y.is_finite() && cog.z.is_finite()) {
+            return Err(TwinError::Malformed(
+                "twin state: mass_properties.cog must be finite".into(),
+            ));
+        }
+
+        // Validate the restored progress against the project: ids that are
+        // not activities of the project would corrupt the progress fraction.
+        let known: HashSet<ActivityId> = vessel
+            .build_phases
+            .iter()
+            .flat_map(|p| p.activities.iter().map(|a| a.id))
+            .collect();
+        for (name, set) in [
+            ("completed", &completed),
+            ("in_progress", &in_progress),
+            ("blocked", &blocked),
+        ] {
+            if let Some(bad) = set.iter().find(|a| !known.contains(a)) {
+                return Err(TwinError::Malformed(format!(
+                    "twin state: {name} references unknown activity {bad}"
+                )));
+            }
+        }
+        // The installed mass cannot exceed everything the weight model holds.
+        let model_total: f64 = weight.items.iter().map(|i| i.weight_kg).sum();
+        if mass_kg > model_total * (1.0 + 1e-9) + 1e-9 {
+            return Err(TwinError::Malformed(format!(
+                "twin state: mass_properties.mass_kg {mass_kg} exceeds the weight model total {model_total}"
+            )));
+        }
+
+        let support_condition = match v.get("support_condition") {
+            // Absent in files written before this field existed.
+            None => SupportCondition::Floating,
+            Some(s) => Self::support_from_json(s)?,
+        };
+        let quality_records = Self::quality_from_json(v.get("quality_records"))?;
+        let sensor_data = Self::sensors_from_json(v.get("sensor_data"))?;
 
         let member_count = vessel.build_phases.iter().map(|p| p.activities.len()).sum();
         let mut twin = Self {
@@ -729,9 +785,9 @@ impl DigitalTwin {
                 current_geometry: tpt_yard_core::Geometry3D::new(),
                 current_mass_properties: MassProperties { mass_kg, cog },
             },
-            support_condition: SupportCondition::Floating,
-            quality_records: Vec::new(),
-            sensor_data: Vec::new(),
+            support_condition,
+            quality_records,
+            sensor_data,
         };
         twin.structural_model.connected_fraction = if twin.structural_model.member_count > 0 {
             twin.assembly_state.completed_activities.len() as f64
@@ -741,6 +797,119 @@ impl DigitalTwin {
         };
         twin.activity_graph()?;
         Ok(twin)
+    }
+
+    fn support_from_json(s: &tpt_yard_core::json::Value) -> Result<SupportCondition, TwinError> {
+        let bad = |m: String| TwinError::Malformed(format!("twin state: support_condition {m}"));
+        let num = |k: &str| -> Result<f64, TwinError> {
+            let n = s
+                .get(k)
+                .and_then(|n| n.as_f64())
+                .ok_or_else(|| bad(format!("missing numeric '{k}'")))?;
+            if n.is_finite() {
+                Ok(n)
+            } else {
+                Err(bad(format!("'{k}' must be finite")))
+            }
+        };
+        let kind = s
+            .get("kind")
+            .and_then(|k| k.as_str())
+            .ok_or_else(|| bad("missing 'kind'".into()))?;
+        Ok(match kind {
+            "floating" => SupportCondition::Floating,
+            "orbital" => SupportCondition::Orbital,
+            "slipway" => SupportCondition::Slipway {
+                fore_poppet_x: num("fore_poppet_x")?,
+                aft_way_x: num("aft_way_x")?,
+            },
+            "keel_blocks" => {
+                let arr = s
+                    .get("positions")
+                    .and_then(|p| p.as_array())
+                    .ok_or_else(|| bad("missing 'positions'".into()))?;
+                let mut positions = Vec::with_capacity(arr.len());
+                for (i, p) in arr.iter().enumerate() {
+                    let c = p
+                        .as_array()
+                        .filter(|c| c.len() == 3)
+                        .ok_or_else(|| bad(format!("positions[{i}] must be [x,y,z]")))?;
+                    let f = |j: usize| -> Result<f64, TwinError> {
+                        c[j].as_f64()
+                            .filter(|n| n.is_finite())
+                            .ok_or_else(|| bad(format!("positions[{i}][{j}] must be a number")))
+                    };
+                    positions.push(Vector3::new(f(0)?, f(1)?, f(2)?));
+                }
+                SupportCondition::KeelBlocks { positions }
+            }
+            other => return Err(bad(format!("unknown kind '{other}'"))),
+        })
+    }
+
+    fn quality_from_json(
+        v: Option<&tpt_yard_core::json::Value>,
+    ) -> Result<Vec<QualityRecord>, TwinError> {
+        let bad = |m: String| TwinError::Malformed(format!("twin state: quality_records {m}"));
+        let Some(v) = v else { return Ok(Vec::new()) };
+        let arr = v.as_array().ok_or_else(|| bad("must be an array".into()))?;
+        arr.iter()
+            .enumerate()
+            .map(|(i, q)| {
+                let id = q
+                    .get("id")
+                    .and_then(|n| n.as_u64())
+                    .ok_or_else(|| bad(format!("[{i}].id must be an integer")))?;
+                let activity = q
+                    .get("activity_id")
+                    .and_then(|n| n.as_u64())
+                    .ok_or_else(|| bad(format!("[{i}].activity_id must be an integer")))?;
+                let accepted = q
+                    .get("accepted")
+                    .and_then(|b| b.as_bool())
+                    .ok_or_else(|| bad(format!("[{i}].accepted must be a boolean")))?;
+                let description = q
+                    .get("description")
+                    .and_then(|d| d.as_str())
+                    .ok_or_else(|| bad(format!("[{i}].description must be a string")))?;
+                Ok(QualityRecord {
+                    id,
+                    activity_id: ActivityId(activity),
+                    accepted,
+                    description: description.to_string(),
+                })
+            })
+            .collect()
+    }
+
+    fn sensors_from_json(
+        v: Option<&tpt_yard_core::json::Value>,
+    ) -> Result<Vec<SensorReading>, TwinError> {
+        let bad = |m: String| TwinError::Malformed(format!("twin state: sensor_data {m}"));
+        let Some(v) = v else { return Ok(Vec::new()) };
+        let arr = v.as_array().ok_or_else(|| bad("must be an array".into()))?;
+        arr.iter()
+            .enumerate()
+            .map(|(i, s)| {
+                let timestamp_s = s
+                    .get("timestamp_s")
+                    .and_then(|n| n.as_f64())
+                    .ok_or_else(|| bad(format!("[{i}].timestamp_s must be a number")))?;
+                let value = s
+                    .get("value")
+                    .and_then(|n| n.as_f64())
+                    .ok_or_else(|| bad(format!("[{i}].value must be a number")))?;
+                let sensor = s
+                    .get("sensor")
+                    .and_then(|n| n.as_str())
+                    .ok_or_else(|| bad(format!("[{i}].sensor must be a string")))?;
+                Ok(SensorReading {
+                    timestamp_s,
+                    sensor: sensor.to_string(),
+                    value,
+                })
+            })
+            .collect()
     }
 
     /// Ingests a live sensor/scan batch (review 7H roadmap item: "live
@@ -832,13 +1001,112 @@ impl DigitalTwin {
         // failure to load time.
         self.activity_graph()?;
         let set = |name: &str, items: &HashSet<ActivityId>| {
+            // Sorted: HashSet iteration order is random, and saved files
+            // must be deterministic (diffable, hashable).
+            let mut ids: Vec<u64> = items.iter().map(|a| a.0).collect();
+            ids.sort_unstable();
             (
                 name.to_string(),
-                Value::Array(items.iter().map(|a| Value::Number(a.0 as f64)).collect()),
+                Value::Array(ids.into_iter().map(|a| Value::Number(a as f64)).collect()),
             )
         };
+        let max_id = tpt_yard_core::MAX_JSON_ID;
+        let all_ids = self
+            .assembly_state
+            .completed_activities
+            .iter()
+            .chain(&self.assembly_state.in_progress)
+            .chain(&self.assembly_state.blocked)
+            .map(|a| a.0)
+            .chain(
+                self.quality_records
+                    .iter()
+                    .flat_map(|q| [q.id, q.activity_id.0]),
+            );
+        if all_ids.into_iter().any(|id| id > max_id) {
+            return Err(TwinError::Malformed(
+                "an id exceeds 2^53 and cannot be written to JSON exactly".into(),
+            ));
+        }
+        if self
+            .sensor_data
+            .iter()
+            .any(|s| !s.timestamp_s.is_finite() || !s.value.is_finite())
+        {
+            return Err(TwinError::Malformed(
+                "a sensor reading is not finite and cannot be written to JSON".into(),
+            ));
+        }
         let mp = &self.assembly_state.current_mass_properties;
+        let support = match &self.support_condition {
+            SupportCondition::KeelBlocks { positions } => Value::Object(vec![
+                ("kind".to_string(), Value::String("keel_blocks".into())),
+                (
+                    "positions".to_string(),
+                    Value::Array(
+                        positions
+                            .iter()
+                            .map(|p| {
+                                Value::Array(vec![
+                                    Value::Number(p.x),
+                                    Value::Number(p.y),
+                                    Value::Number(p.z),
+                                ])
+                            })
+                            .collect(),
+                    ),
+                ),
+            ]),
+            SupportCondition::Slipway {
+                fore_poppet_x,
+                aft_way_x,
+            } => Value::Object(vec![
+                ("kind".to_string(), Value::String("slipway".into())),
+                ("fore_poppet_x".to_string(), Value::Number(*fore_poppet_x)),
+                ("aft_way_x".to_string(), Value::Number(*aft_way_x)),
+            ]),
+            SupportCondition::Floating => {
+                Value::Object(vec![("kind".to_string(), Value::String("floating".into()))])
+            }
+            SupportCondition::Orbital => {
+                Value::Object(vec![("kind".to_string(), Value::String("orbital".into()))])
+            }
+        };
+        let quality = Value::Array(
+            self.quality_records
+                .iter()
+                .map(|q| {
+                    Value::Object(vec![
+                        ("id".to_string(), Value::Number(q.id as f64)),
+                        (
+                            "activity_id".to_string(),
+                            Value::Number(q.activity_id.0 as f64),
+                        ),
+                        ("accepted".to_string(), Value::Bool(q.accepted)),
+                        (
+                            "description".to_string(),
+                            Value::String(q.description.clone()),
+                        ),
+                    ])
+                })
+                .collect(),
+        );
+        let sensors = Value::Array(
+            self.sensor_data
+                .iter()
+                .map(|s| {
+                    Value::Object(vec![
+                        ("timestamp_s".to_string(), Value::Number(s.timestamp_s)),
+                        ("sensor".to_string(), Value::String(s.sensor.clone())),
+                        ("value".to_string(), Value::Number(s.value)),
+                    ])
+                })
+                .collect(),
+        );
         Ok(Value::Object(vec![
+            ("support_condition".to_string(), support),
+            ("quality_records".to_string(), quality),
+            ("sensor_data".to_string(), sensors),
             ("vessel".to_string(), self.vessel.to_json()),
             ("weight_model".to_string(), self.weight_model.to_json()),
             set("completed", &self.assembly_state.completed_activities),
@@ -1217,6 +1485,128 @@ mod tests {
         assert!(swap("\"completed\":[", "\"completed\":[1.5,").is_err());
         assert!(swap("\"mass_kg\":", "\"mass_x_kg\":").is_err());
         assert!(swap("\"cog\":[", "\"cog\":[1,2,").is_err());
+    }
+
+    /// 8B13: NaN/inf support geometry or CoG must fail the check, not pass
+    /// through `x <= 0.0` / `x > 0.0` comparisons that are false for NaN.
+    #[test]
+    fn non_finite_support_geometry_fails_check() {
+        let mut twin = twin_on_blocks(2);
+        twin.advance_phase(&ActivityId(1)).unwrap();
+        twin.support_condition = SupportCondition::KeelBlocks {
+            positions: vec![
+                Vector3::new(f64::NAN, -3.0, 0.0),
+                Vector3::new(25.0, 3.0, 0.0),
+            ],
+        };
+        assert!(!twin.structural_check().passed);
+        twin.support_condition = SupportCondition::Slipway {
+            fore_poppet_x: f64::NAN,
+            aft_way_x: 0.0,
+        };
+        assert!(!twin.structural_check().passed);
+        twin.support_condition = SupportCondition::Slipway {
+            fore_poppet_x: f64::INFINITY,
+            aft_way_x: 0.0,
+        };
+        assert!(!twin.structural_check().passed);
+        // Non-finite weight/CoG against valid supports.
+        let twin = twin_on_blocks(2);
+        assert!(
+            !twin
+                .check_supports_for(100.0, Vector3::new(f64::NAN, 0.0, 0.0))
+                .passed
+        );
+        assert!(!twin.check_supports_for(f64::NAN, Vector3::ZERO).passed);
+    }
+
+    /// 8A16: save/load is lossless (support condition, quality records,
+    /// sensor stream included) for every support-condition variant.
+    #[test]
+    fn json_round_trip_is_lossless() {
+        let mut twin = twin_on_blocks(4);
+        twin.advance_phase(&ActivityId(1)).unwrap();
+        twin.advance_phase(&ActivityId(2)).unwrap();
+        twin.assembly_state.in_progress.insert(ActivityId(3));
+        twin.assembly_state.blocked.insert(ActivityId(4));
+        twin.record_quality(QualityRecord {
+            id: 7,
+            activity_id: ActivityId(2),
+            accepted: false,
+            description: "weld \"porosity\"\nrework".into(),
+        });
+        twin.push_sensor_reading(SensorReading {
+            timestamp_s: 1.5,
+            sensor: "strain-1".into(),
+            value: -0.25,
+        });
+        let back = DigitalTwin::from_json_value(&twin.to_json().unwrap()).unwrap();
+        assert_eq!(back, twin);
+        // ... and via text.
+        let text = twin.to_json().unwrap().to_string_pretty();
+        let back = DigitalTwin::from_json_value(&tpt_yard_core::json::Value::parse(&text).unwrap())
+            .unwrap();
+        assert_eq!(back, twin);
+
+        for sc in [
+            SupportCondition::Floating,
+            SupportCondition::Orbital,
+            SupportCondition::Slipway {
+                fore_poppet_x: 30.5,
+                aft_way_x: -2.0,
+            },
+        ] {
+            let mut t = twin_on_blocks(2);
+            t.support_condition = sc.clone();
+            let back = DigitalTwin::from_json_value(&t.to_json().unwrap()).unwrap();
+            assert_eq!(back.support_condition, sc);
+        }
+    }
+
+    /// 8A16: progress sets are written in sorted order (HashSet iteration
+    /// order is random).
+    #[test]
+    fn json_progress_sets_are_sorted() {
+        let mut twin = twin_on_blocks(2);
+        for id in [900u64, 5, 77, 3, 1000, 42, 8] {
+            twin.assembly_state.in_progress.insert(ActivityId(id));
+        }
+        // Unknown ids are rejected on load, so only inspect the written form.
+        let json = twin.to_json().unwrap();
+        let arr: Vec<f64> = json
+            .get("in_progress")
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_f64().unwrap())
+            .collect();
+        let mut sorted = arr.clone();
+        sorted.sort_by(f64::total_cmp);
+        assert_eq!(arr, sorted);
+        assert_eq!(arr.len(), 7);
+    }
+
+    /// 8A16: restored state is validated against the project.
+    #[test]
+    fn from_json_validates_state_against_project() {
+        let twin = twin_on_blocks(3);
+        let good = twin.to_json().unwrap().to_string_compact();
+        let load =
+            |t: &str| DigitalTwin::from_json_value(&tpt_yard_core::json::Value::parse(t).unwrap());
+        assert!(load(&good).is_ok());
+        // Completed id that is not in the project would push
+        // connected_fraction above 1.
+        assert!(matches!(
+            load(&good.replace("\"completed\":[]", "\"completed\":[1,2,3,99]")),
+            Err(TwinError::Malformed(_))
+        ));
+        assert!(load(&good.replace("\"in_progress\":[]", "\"in_progress\":[99]")).is_err());
+        assert!(load(&good.replace("\"blocked\":[]", "\"blocked\":[99]")).is_err());
+        // Mass properties above anything the weight model holds.
+        assert!(load(&good.replace("\"mass_kg\":0", "\"mass_kg\":1e9")).is_err());
+        // A genuine completed id is fine.
+        assert!(load(&good.replace("\"completed\":[]", "\"completed\":[1]")).is_ok());
     }
 
     /// Regression (review 7A/A3): every rejected advance must leave the twin

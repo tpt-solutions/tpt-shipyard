@@ -6,7 +6,7 @@
 
 use crate::ids::ProjectId;
 use crate::json::Value;
-use crate::phase::BuildPhase;
+use crate::phase::{ActivityType, BuildPhase, StructuralState};
 use crate::{CoreError, PhaseId};
 use tpt_yard_assembly::{ActivityGraph, ActivityId, GraphError};
 
@@ -217,12 +217,34 @@ impl VesselProject {
             ));
         }
 
+        // Ids are written as JSON (f64) numbers: above 2^53 they would be
+        // silently corrupted on save, so reject them up front.
+        let id_ok = |n: u64| n <= crate::MAX_JSON_ID;
+        if !id_ok(self.id.0) {
+            return err(format!("project id {} exceeds 2^53", self.id.0));
+        }
+        if !id_ok(self.current_phase.0) {
+            return err("current_phase exceeds 2^53".into());
+        }
+        self.validate_vessel_type()?;
+
         let mut phase_ids = std::collections::BTreeSet::new();
         let mut activity_ids = std::collections::BTreeSet::new();
         let mut dependencies: Vec<(ActivityId, Vec<ActivityId>)> = Vec::new();
         for phase in &self.build_phases {
             if !phase_ids.insert(phase.id) {
                 return err(format!("duplicate phase id {:?}", phase.id));
+            }
+            if !id_ok(phase.id.0) {
+                return err(format!("phase id {} exceeds 2^53", phase.id.0));
+            }
+            if let StructuralState::Partial { completion } = phase.structural_state {
+                if !completion.is_finite() || !(0.0..=1.0).contains(&completion) {
+                    return err(format!(
+                        "phase {:?} partial completion {} is outside [0, 1]",
+                        phase.id, completion
+                    ));
+                }
             }
             if !phase.duration_days.is_finite() || phase.duration_days < 0.0 {
                 return err(format!(
@@ -253,11 +275,27 @@ impl VesselProject {
                 if !activity_ids.insert(a.id) {
                     return err(format!("duplicate activity id {}", a.id));
                 }
-                if !a.duration_hours.is_finite() || a.duration_hours <= 0.0 {
+                if !crate::finite_positive(a.duration_hours) {
                     return err(format!(
                         "activity {} has non-finite or non-positive duration",
                         a.id
                     ));
+                }
+                if !id_ok(a.id.0) || a.dependencies.iter().any(|d| !id_ok(d.0)) {
+                    return err(format!("activity {} (or a dependency) exceeds 2^53", a.id));
+                }
+                if let ActivityType::RoboticAssembly { robot } = &a.activity_type {
+                    if !id_ok(robot.0) {
+                        return err(format!("activity {} robot id exceeds 2^53", a.id));
+                    }
+                }
+                for r in &a.resources {
+                    if !crate::finite_positive(r.capacity) {
+                        return err(format!(
+                            "activity {} resource '{}' has non-finite or non-positive capacity",
+                            a.id, r.name
+                        ));
+                    }
                 }
                 dependencies.push((a.id, a.dependencies.clone()));
             }
@@ -269,7 +307,43 @@ impl VesselProject {
                 }
             }
         }
+        // Dependency cycles (including self-dependencies) make the plan
+        // unschedulable.
+        self.activity_graph()
+            .map_err(|e| CoreError::Validation(format!("activity dependency network: {e}")))?;
         Ok(())
+    }
+
+    /// Range checks on the vessel-type parameters.
+    fn validate_vessel_type(&self) -> Result<(), CoreError> {
+        let pos = |name: &str, x: f64| -> Result<(), CoreError> {
+            if crate::finite_positive(x) {
+                Ok(())
+            } else {
+                Err(CoreError::Validation(format!(
+                    "vessel parameter {name} must be finite and positive (got {x})"
+                )))
+            }
+        };
+        match &self.vessel_type {
+            VesselType::Sea(SeaVesselType::Tanker { deadweight_tonnes }) => {
+                pos("deadweight_tonnes", *deadweight_tonnes)
+            }
+            VesselType::Sea(SeaVesselType::LngCarrier { cargo_volume_m3 }) => {
+                pos("cargo_volume_m3", *cargo_volume_m3)
+            }
+            VesselType::Space(SpaceVesselType::OrbitalHabitat {
+                rotation_rpm,
+                radius_m,
+            }) => {
+                pos("rotation_rpm", *rotation_rpm)?;
+                pos("radius_m", *radius_m)
+            }
+            VesselType::Space(SpaceVesselType::SolarPowerStation { array_area_m2 }) => {
+                pos("array_area_m2", *array_area_m2)
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Index of a phase in `build_phases`.
@@ -290,7 +364,8 @@ impl VesselProject {
                 g.add_activity(a.id, a.name.clone(), a.duration_hours, &a.dependencies)?;
             }
         }
-        g.validate()?;
+        // Also rejects dependency cycles (documented above).
+        g.topological_order()?;
         Ok(g)
     }
 
@@ -680,7 +755,9 @@ impl VesselProject {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::phase::{ActivityType, AssemblyActivity, WeightState};
+    use crate::phase::{
+        ActivityType, AssemblyActivity, Resource, ResourceKind, StructuralState, WeightState,
+    };
     use tpt_yard_assembly::ActivityId;
 
     /// Helper: a minimal valid project for validation tests.
@@ -749,6 +826,115 @@ mod tests {
         ));
         p.build_phases.push(phase2);
         assert!(matches!(p.validate(), Err(CoreError::Validation(_))));
+    }
+
+    #[test]
+    fn validate_rejects_dependency_cycle() {
+        let mut p = valid_project();
+        let mut b =
+            crate::AssemblyActivity::new(ActivityId(2), "b", crate::ActivityType::CutSteel, 1.0);
+        b.dependencies = vec![ActivityId(1)];
+        p.build_phases[0].activities[0].dependencies = vec![ActivityId(2)];
+        p.build_phases[0].activities.push(b);
+        assert!(matches!(p.validate(), Err(CoreError::Validation(_))));
+        // Self-dependency too.
+        let mut p = valid_project();
+        p.build_phases[0].activities[0].dependencies = vec![ActivityId(1)];
+        assert!(matches!(p.validate(), Err(CoreError::Validation(_))));
+    }
+
+    #[test]
+    fn validate_rejects_bad_vessel_params_capacity_and_completion() {
+        let mut p = valid_project();
+        p.vessel_type = VesselType::Sea(SeaVesselType::Tanker {
+            deadweight_tonnes: f64::NAN,
+        });
+        assert!(p.validate().is_err());
+        p.vessel_type = VesselType::Sea(SeaVesselType::Tanker {
+            deadweight_tonnes: -5.0,
+        });
+        assert!(p.validate().is_err());
+        p.vessel_type = VesselType::Space(SpaceVesselType::OrbitalHabitat {
+            rotation_rpm: 2.0,
+            radius_m: f64::INFINITY,
+        });
+        assert!(p.validate().is_err());
+        p.vessel_type = VesselType::Space(SpaceVesselType::OrbitalHabitat {
+            rotation_rpm: 2.0,
+            radius_m: 100.0,
+        });
+        assert!(p.validate().is_ok());
+
+        for cap in [f64::NAN, f64::INFINITY, -1.0, 0.0] {
+            let mut p = valid_project();
+            p.build_phases[0].activities[0].resources.push(Resource {
+                name: "crane".into(),
+                kind: ResourceKind::Crane,
+                capacity: cap,
+            });
+            assert!(p.validate().is_err(), "capacity {cap}");
+        }
+
+        for c in [f64::NAN, -0.1, 1.5] {
+            let mut p = valid_project();
+            p.build_phases[0].structural_state = StructuralState::Partial { completion: c };
+            assert!(p.validate().is_err(), "completion {c}");
+        }
+        let mut p = valid_project();
+        p.build_phases[0].structural_state = StructuralState::Partial { completion: 0.5 };
+        assert!(p.validate().is_ok());
+    }
+
+    #[test]
+    fn validate_rejects_non_finite_durations_and_weights() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0] {
+            let mut p = valid_project();
+            p.build_phases[0].activities[0].duration_hours = bad;
+            assert!(p.validate().is_err(), "activity duration {bad}");
+        }
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut p = valid_project();
+            p.build_phases[0].weight_state.design_kg = bad;
+            assert!(p.validate().is_err(), "design_kg {bad}");
+            let mut p = valid_project();
+            p.build_phases[0].duration_days = bad;
+            assert!(p.validate().is_err(), "duration_days {bad}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_ids_above_2_pow_53() {
+        let mut p = valid_project();
+        p.id = ProjectId((1u64 << 53) + 1);
+        assert!(p.validate().is_err());
+        let mut p = valid_project();
+        p.build_phases[0].activities[0].id = ActivityId(u64::MAX);
+        assert!(p.validate().is_err());
+        let mut p = valid_project();
+        p.build_phases[0].id = PhaseId((1u64 << 53) + 1);
+        p.current_phase = p.build_phases[0].id;
+        assert!(p.validate().is_err());
+        let mut p = valid_project();
+        p.id = ProjectId(1u64 << 53);
+        assert!(p.validate().is_ok());
+    }
+
+    #[test]
+    fn resource_kind_names_are_stable_and_round_trip() {
+        let all = [
+            (ResourceKind::Crane, "Crane"),
+            (ResourceKind::Workshop, "Workshop"),
+            (ResourceKind::Drydock, "Drydock"),
+            (ResourceKind::WeldingStation, "WeldingStation"),
+            (ResourceKind::Robot, "Robot"),
+            (ResourceKind::Crew, "Crew"),
+            (ResourceKind::Transport, "Transport"),
+        ];
+        for (k, n) in all {
+            assert_eq!(k.name(), n);
+            assert_eq!(ResourceKind::from_name(n), Some(k));
+        }
+        assert_eq!(ResourceKind::from_name("Skyhook"), None);
     }
 
     #[test]
