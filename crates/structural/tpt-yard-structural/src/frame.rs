@@ -588,9 +588,6 @@ mod tests {
                 fix_rot: false,
             });
             let sol = model.solve_dense().unwrap();
-            for (i, (n_f, _v, m1, _m2)) in sol.member_forces.iter().enumerate() {
-                eprintln!("dbg: m{i}: N {n_f:.3e} M {m1:.3e}");
-            }
             let mut worst_axial = 0.0_f64;
             let mut worst_bending = 0.0_f64;
             for (n_f, _v, m1, m2) in &sol.member_forces {

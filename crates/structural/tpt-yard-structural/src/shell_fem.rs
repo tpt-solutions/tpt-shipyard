@@ -601,7 +601,6 @@ mod tests {
         let reference = 0.3024;
         let coarse = scordelis_lo(4);
         let fine = scordelis_lo(8);
-        eprintln!("scordelis-lo 4x4 {coarse:.4}  8x8 {fine:.4}  ref {reference}");
         // Monotone convergence towards the reference.
         assert!(
             (fine - reference).abs() < (coarse - reference).abs(),

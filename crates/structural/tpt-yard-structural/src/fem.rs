@@ -229,13 +229,11 @@ impl TrussModel {
         let n = kept;
         let dof = 3 * n;
 
-        // Dense symmetric stiffness matrix (row-major).
-        let mut k = vec![0.0f64; dof * dof];
+        // Sparse stiffness assembled as (row, col, value) triplets straight
+        // into CSR — no dof x dof dense matrix is ever allocated.
+        let mut triplets: Vec<(usize, usize, f64)> =
+            Vec::with_capacity(36 * condensed.elements.len() + dof);
         let mut f = vec![0.0f64; dof];
-
-        let add = |i: usize, j: usize, v: f64, k: &mut Vec<f64>| {
-            k[i * dof + j] += v;
-        };
 
         // Stiffness scale of the model: drives both the penalty magnitude
         // and the singularity threshold, so the solver behaves the same for
@@ -272,7 +270,10 @@ impl TrussModel {
                 for j in 0..6 {
                     let dj = d[j % 3];
                     let sign = if (i < 3) == (j < 3) { 1.0 } else { -1.0 };
-                    add(idx[i], idx[j], kk * di * dj * sign, &mut k);
+                    let v = kk * di * dj * sign;
+                    if v != 0.0 {
+                        triplets.push((idx[i], idx[j], v));
+                    }
                 }
             }
             // Self weight: half to each end node.
@@ -294,7 +295,7 @@ impl TrussModel {
             for (fixed, axis) in [(s.fix_x, 0), (s.fix_y, 1), (s.fix_z, 2)] {
                 if fixed {
                     let i = 3 * s.node + axis;
-                    k[i * dof + i] += penalty;
+                    triplets.push((i, i, penalty));
                 }
             }
         }
@@ -314,7 +315,8 @@ impl TrussModel {
                 }
             }
         }
-        let x = pcg_solve(dof, &k, &f, k_scale, &penalty_mask)?;
+        let csr = Csr::from_triplets(dof, triplets);
+        let x = pcg_solve_csr(&csr, &f, k_scale, &penalty_mask)?;
 
         // Map displacements back to the model's node indexing (orphan nodes
         // carry nothing and stay at zero).
@@ -382,6 +384,59 @@ impl Csr {
         }
     }
 
+    /// Builds a CSR matrix from `(row, col, value)` triplets, summing
+    /// duplicates (element contributions that share a DOF) and dropping
+    /// entries that cancel to exactly zero. O(nnz log nnz).
+    fn from_triplets(n: usize, mut triplets: Vec<(usize, usize, f64)>) -> Self {
+        triplets.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+        let mut row_ptr = vec![0usize; n + 1];
+        let mut col: Vec<usize> = Vec::with_capacity(triplets.len());
+        let mut val: Vec<f64> = Vec::with_capacity(triplets.len());
+        let mut row_of: Vec<usize> = Vec::with_capacity(triplets.len());
+        for (r, c, v) in triplets {
+            if let (Some(&lr), Some(&lc)) = (row_of.last(), col.last()) {
+                if lr == r && lc == c {
+                    *val.last_mut().expect("parallel vectors") += v;
+                    continue;
+                }
+            }
+            row_of.push(r);
+            col.push(c);
+            val.push(v);
+        }
+        // Drop exact-zero sums, then count per row.
+        let mut keep_col = Vec::with_capacity(col.len());
+        let mut keep_val = Vec::with_capacity(val.len());
+        for ((r, c), v) in row_of.iter().zip(&col).zip(&val) {
+            if *v != 0.0 {
+                row_ptr[*r + 1] += 1;
+                keep_col.push(*c);
+                keep_val.push(*v);
+            }
+        }
+        for i in 0..n {
+            row_ptr[i + 1] += row_ptr[i];
+        }
+        Self {
+            n,
+            row_ptr,
+            col: keep_col,
+            val: keep_val,
+        }
+    }
+
+    /// The main diagonal (0.0 where no entry is stored).
+    fn diagonal(&self) -> Vec<f64> {
+        (0..self.n)
+            .map(|i| {
+                (self.row_ptr[i]..self.row_ptr[i + 1])
+                    .filter(|&t| self.col[t] == i)
+                    .map(|t| self.val[t])
+                    .sum()
+            })
+            .collect()
+    }
+
     fn matvec(&self, x: &[f64]) -> Vec<f64> {
         let mut y = Vec::with_capacity(self.n);
         for row in 0..self.n {
@@ -405,12 +460,23 @@ pub(crate) fn pcg_solve(
     k_scale: f64,
     penalty_mask: &[bool],
 ) -> Result<Vec<f64>, FemError> {
-    let csr = Csr::from_dense(a, n);
+    pcg_solve_csr(&Csr::from_dense(a, n), b, k_scale, penalty_mask)
+}
+
+/// [`pcg_solve`] on an already-sparse matrix.
+fn pcg_solve_csr(
+    csr: &Csr,
+    b: &[f64],
+    k_scale: f64,
+    penalty_mask: &[bool],
+) -> Result<Vec<f64>, FemError> {
+    let n = csr.n;
     // Jacobi preconditioner (the diagonal is strictly positive on an SPD
     // penalized system).
-    let inv_diag: Vec<f64> = (0..n)
-        .map(|i| {
-            let d = a[i * n + i];
+    let inv_diag: Vec<f64> = csr
+        .diagonal()
+        .into_iter()
+        .map(|d| {
             if d.abs() <= k_scale * 1e-12 {
                 return 0.0; // signals singular below
             }
@@ -445,9 +511,19 @@ pub(crate) fn pcg_solve(
     let max_iter = 2 * n + 200;
     // No free-row loads: the free DOFs carry nothing and their solution
     // is zero (penalty rows react at their own rows). The relative
-    // convergence test below is unsatisfiable against a zero norm.
+    // convergence test below is unsatisfiable against a zero norm, and a
+    // zero right-hand side cannot reveal a mechanism (x = 0 satisfies a
+    // singular system too) -- so probe the matrix with a unit load on every
+    // free DOF: if that does not solve, the structure is a mechanism.
     if b_free <= 1e-12 {
-        return Ok(x);
+        let probe: Vec<f64> = penalty_mask
+            .iter()
+            .map(|&pen| if pen { 0.0 } else { k_scale })
+            .collect();
+        if probe.iter().all(|&v| v == 0.0) {
+            return Ok(x); // everything restrained: trivially stable
+        }
+        return pcg_solve_csr(csr, &probe, k_scale, penalty_mask).map(|_| x);
     }
     for it in 0..max_iter {
         let fr = free_norm(&r);
@@ -1152,5 +1228,95 @@ mod tests {
         // weight (force grows linearly from 0 at the free end to w at the
         // support).
         assert!(close(sol.axial_forces[0], w / 2.0, w * 5e-3));
+    }
+
+    /// Regression (review 8B1): a mechanism with NO free-DOF load used to
+    /// return `Ok` (zero displacements). Two collinear bars with a single
+    /// pinned end and lateral guides are free to slide along their axis.
+    #[test]
+    fn zero_load_mechanism_is_an_error() {
+        let node = |x: f64| Node {
+            position: Vector3::new(x, 0.0, 0.0),
+        };
+        let bar = |a: usize, b: usize| Element {
+            nodes: [a, b],
+            area_m2: 0.01,
+            youngs_modulus_gpa: 210.0,
+            density_kg_m3: 0.0,
+        };
+        // No axial restraint anywhere: rigid-body slide along x.
+        let mechanism = TrussModel {
+            nodes: vec![node(0.0), node(1.0), node(2.0)],
+            elements: vec![bar(0, 1), bar(1, 2)],
+            supports: (0..3)
+                .map(|i| Support {
+                    node: i,
+                    fix_x: false,
+                    fix_y: true,
+                    fix_z: true,
+                })
+                .collect(),
+            loads: vec![],
+        };
+        assert_eq!(mechanism.solve(), Err(FemError::SingularSystem));
+
+        // The same model with the x restraint is stable: a zero-load solve
+        // is Ok and returns zero displacements.
+        let mut stable = mechanism.clone();
+        stable.supports[0].fix_x = true;
+        let sol = stable.solve().expect("restrained chain solves");
+        assert_eq!(sol.max_displacement_m, 0.0);
+    }
+
+    /// Regression (review 8B14): the assembly no longer builds a dense
+    /// dof x dof matrix. A 5,000-node chain (15,000 DOF) would need a
+    /// 1.8 GB dense matrix; sparse assembly solves it in a moment.
+    #[test]
+    fn five_thousand_node_chain_solves_without_dense_matrix() {
+        const N: usize = 5_000;
+        let nodes: Vec<Node> = (0..N)
+            .map(|i| Node {
+                position: Vector3::new(i as f64, 0.0, 0.0),
+            })
+            .collect();
+        let elements: Vec<Element> = (0..N - 1)
+            .map(|i| Element {
+                nodes: [i, i + 1],
+                area_m2: 0.01,
+                youngs_modulus_gpa: 210.0,
+                density_kg_m3: 0.0,
+            })
+            .collect();
+        let mut supports = vec![Support::pinned(0)];
+        for i in 1..N {
+            supports.push(Support {
+                node: i,
+                fix_x: false,
+                fix_y: true,
+                fix_z: true,
+            });
+        }
+        let f = 1.0e5;
+        let model = TrussModel {
+            nodes,
+            elements,
+            supports,
+            loads: vec![NodalLoad {
+                node: N - 1,
+                force: Vector3::new(f, 0.0, 0.0),
+            }],
+        };
+        let t0 = std::time::Instant::now();
+        let sol = model.solve().expect("long chain must solve");
+        // Uniform tension F in every bar; tip stretch = F L_total / EA.
+        assert!((sol.axial_forces[0] - f).abs() < 1e-2 * f);
+        assert!((sol.axial_forces[N / 2] - f).abs() < 1e-2 * f);
+        let expected = f * (N - 1) as f64 / (210.0e9 * 0.01);
+        assert!((sol.displacements[N - 1].x - expected).abs() < 1e-2 * expected);
+        assert!(
+            t0.elapsed().as_secs() < 30,
+            "sparse solve took {:?}",
+            t0.elapsed()
+        );
     }
 }
