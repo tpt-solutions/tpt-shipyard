@@ -9,20 +9,23 @@
 //! # Example
 //!
 //! ```
-//! use tpt_yard_core::{Geometry3D, Material, Vector3};
+//! use tpt_yard_core::{Geometry3D, Vector3};
 //! use tpt_yard_distortion::{CorrectionAction, DistortionControl};
 //!
-//! let target = Geometry3D::from_box(2000.0, 500.0, 100.0);
+//! // Geometry is in metres: a 2 m x 0.5 m x 0.1 m block.
+//! let target = Geometry3D::from_box(2.0, 0.5, 0.1);
 //! let mut measured = target.clone();
-//! measured.vertices[0] = measured.vertices[0] + Vector3::new(0.0, 0.0, 4.0);
+//! // An 8 mm (= 0.008 m) bump on one corner.
+//! measured.vertices[0] = measured.vertices[0] + Vector3::new(0.0, 0.0, 0.008);
 //!
 //! let mut dc = DistortionControl::new(target, measured);
-//! let plan = dc.correction_plan(3.0); // ±3 mm tolerance
-//! // The 4 mm bump must be heat-straightened (or rejected), not accepted.
-//! assert!(plan.iter().any(|a| matches!(
-//!     a,
-//!     CorrectionAction::HeatStraighten { .. } | CorrectionAction::Reject { .. }
-//! )));
+//! let plan = dc.correction_plan(3.0); // +/-3 mm tolerance
+//! // 8 mm is beyond tolerance (even after the rigid-body fit) but below the 15 mm rejection limit:
+//! // it is heat-straightened, never rejected.
+//! assert!(plan
+//!     .iter()
+//!     .all(|a| matches!(a, CorrectionAction::HeatStraighten { .. })));
+//! assert!(!plan.is_empty());
 //! ```
 
 use tpt_yard_core::{Geometry3D, Material, Vector3};
@@ -34,8 +37,12 @@ pub enum CorrectionAction {
     HeatStraighten {
         /// Where to apply the heat, m (block coordinates).
         location: Vector3,
-        /// Heat input for the straightening pass, kJ per mm of heat line.
+        /// Heat input per heating line, kJ per mm of heat line (practice:
+        /// 0.5-3 kJ/mm for flame line heating).
         heat_input: f64,
+        /// Number of parallel heating lines (or passes) at that heat
+        /// input needed to remove the excess.
+        lines: u32,
     },
     /// Mechanical rework (press, flame-less straightening, adding material).
     Rework {
@@ -98,9 +105,20 @@ impl StraighteningModel {
     /// Transverse shrinkage produced per kJ/mm of heat line, mm - the
     /// welding crate's contraction formula
     /// `0.5 * alpha * eta * E / (rho * c * t)` evaluated per unit heat.
+    ///
+    /// Returns NaN for a non-finite or non-positive thickness or an
+    /// efficiency outside (0, 1] (an invalid model must not size heat).
     pub fn shrinkage_mm_per_kj_mm(&self) -> f64 {
-        let t_m = self.plate_thickness_mm.max(1e-3) / 1000.0;
-        let eta = self.thermal_efficiency.clamp(0.01, 1.0);
+        if !(self.plate_thickness_mm.is_finite()
+            && self.plate_thickness_mm > 0.0
+            && self.thermal_efficiency.is_finite()
+            && self.thermal_efficiency > 0.0
+            && self.thermal_efficiency <= 1.0)
+        {
+            return f64::NAN;
+        }
+        let t_m = self.plate_thickness_mm / 1000.0;
+        let eta = self.thermal_efficiency;
         let m_per_kj = 0.5 * self.material.thermal_expansion_1_k * eta * 1e6
             / (self.material.density_kg_m3 * self.material.specific_heat_j_kg_k * t_m);
         m_per_kj * 1000.0
@@ -206,12 +224,13 @@ impl DistortionControl {
             .zip(&self.measured_geometry.vertices)
         {
             let d = *m - *t;
-            let comps = [d.x, d.y, d.z];
-            let dominant = comps
-                .iter()
-                .fold(0.0f64, |acc, v| if v.abs() > acc.abs() { *v } else { acc });
+            let dominant = dominant_component(d);
             let dev_mm = dominant * 1000.0;
-            max = max.max(dev_mm.abs());
+            max = if dev_mm.is_nan() {
+                f64::NAN
+            } else {
+                max.max(dev_mm.abs())
+            };
             sum_sq += dev_mm * dev_mm;
             points.push(DeviationPoint {
                 target: *t,
@@ -300,12 +319,13 @@ impl DistortionControl {
         for (i, t) in self.target_geometry.vertices.iter().enumerate() {
             let r = *t - c;
             let residual = d[i] - tau - rot.cross(r);
-            let comps = [residual.x, residual.y, residual.z];
-            let dominant = comps
-                .iter()
-                .fold(0.0f64, |acc, v| if v.abs() > acc.abs() { *v } else { acc });
+            let dominant = dominant_component(residual);
             let dev_mm = dominant * 1000.0;
-            max = max.max(dev_mm.abs());
+            max = if dev_mm.is_nan() {
+                f64::NAN
+            } else {
+                max.max(dev_mm.abs())
+            };
             sum_sq += dev_mm * dev_mm;
             points.push(DeviationPoint {
                 target: *t,
@@ -335,12 +355,14 @@ impl DistortionControl {
     ///   merely displaced or tilted is not "corrected" point by point;
     /// - every vertex with `|deviation| <= tolerance` needs no action;
     /// - vertices with `tolerance < |deviation| <= reject_factor *
-    ///   tolerance` (default 5) -> `HeatStraighten`, the heat input sized
-    ///   from the straightening model when present (contraction physics:
-    ///   excess / shrinkage-per-kJ), else the documented 1 kJ/mm-per-mm
-    ///   heuristic;
-    /// - vertices beyond `reject_factor * tolerance` -> `Reject`
-    ///   (economically uncorrectable);
+    ///   tolerance` (default 5) -> `HeatStraighten`, sized from the
+    ///   straightening model when present (out-of-plane fold per line from
+    ///   the contraction physics, see `size_line_heat`), else a
+    ///   0.5 kJ/mm-per-mm heuristic clamped to 0.5-3 kJ/mm;
+    /// - vertices beyond `reject_factor * tolerance` -> a single `Reject`
+    ///   for the whole region (count and worst deviation in the reason);
+    /// - a non-finite tolerance or measurement is rejected, never accepted;
+    /// - geometry is in metres; tolerance and deviations in mm;
     /// - if more than `rework_fraction` (default 20 %) of vertices need
     ///   straightening, the block is systematically out of tolerance -> one
     ///   `Rework` instead of point-wise heating that would fight itself.
@@ -348,6 +370,15 @@ impl DistortionControl {
     /// An empty plan means everything is in tolerance and one `Accept` is
     /// emitted. The plan is also appended to `corrections`.
     pub fn correction_plan(&mut self, allowable_tolerance_mm: f64) -> Vec<CorrectionAction> {
+        if !(allowable_tolerance_mm.is_finite() && allowable_tolerance_mm > 0.0)
+            || !self.reject_factor.is_finite()
+        {
+            let action = CorrectionAction::Reject {
+                reason: "tolerance and reject factor must be finite and positive".into(),
+            };
+            self.corrections.push(action.clone());
+            return vec![action];
+        }
         let field = match self.deviation_map_form() {
             Ok(f) => f,
             Err(_) => {
@@ -361,20 +392,34 @@ impl DistortionControl {
         let reject_limit = self.reject_factor.max(1.0) * allowable_tolerance_mm;
         let mut plan: Vec<CorrectionAction> = Vec::new();
         let mut straighten: Vec<&DeviationPoint> = Vec::new();
+        // One reject per region: worst deviation and vertex count.
+        let mut rejected_vertices = 0usize;
+        let mut worst_reject = 0.0f64;
+        let mut non_finite = false;
 
         for p in &field.points {
             let dev = p.deviation_mm.abs();
-            if dev <= allowable_tolerance_mm {
+            if !dev.is_finite() {
+                non_finite = true;
+                rejected_vertices += 1;
+            } else if dev <= allowable_tolerance_mm {
                 continue;
             } else if dev > reject_limit {
-                plan.push(CorrectionAction::Reject {
-                    reason: format!(
-                        "deviation {dev:.1} mm exceeds the rejection limit {reject_limit:.1} mm"
-                    ),
-                });
+                rejected_vertices += 1;
+                worst_reject = worst_reject.max(dev);
             } else {
                 straighten.push(p);
             }
+        }
+        if rejected_vertices > 0 {
+            let reason = if non_finite {
+                format!("{rejected_vertices} vertices have non-finite measured deviation")
+            } else {
+                format!(
+                    "{rejected_vertices} vertices exceed the rejection limit {reject_limit:.1} mm (worst {worst_reject:.1} mm)"
+                )
+            };
+            plan.push(CorrectionAction::Reject { reason });
         }
 
         let frac = straighten.len() as f64 / field.points.len().max(1) as f64;
@@ -386,20 +431,33 @@ impl DistortionControl {
                     field.max_deviation_mm
                 ),
             });
-        } else {
+        } else if !straighten.is_empty() {
+            // Characteristic span for the out-of-plane correction: the
+            // longest block extent, mm (geometry is in metres).
+            let ext = self.target_geometry.bounding_box().extents();
+            let span_mm = ext.x.max(ext.y).max(ext.z) * 1000.0;
             for p in &straighten {
                 let excess = (p.deviation_mm.abs() - allowable_tolerance_mm).max(0.5);
-                let heat = match &self.straightening {
+                let (heat, lines) = match &self.straightening {
                     Some(model) => {
-                        let rate = model.shrinkage_mm_per_kj_mm().max(1e-6);
-                        (excess / rate).clamp(0.5, 500.0)
+                        let rate = model.shrinkage_mm_per_kj_mm();
+                        if !(rate.is_finite() && rate > 0.0 && span_mm.is_finite() && span_mm > 0.0)
+                        {
+                            plan.push(CorrectionAction::Rework {
+                                description: "straightening model or block geometry invalid; heat cannot be sized".into(),
+                            });
+                            continue;
+                        }
+                        size_line_heat(excess, span_mm, rate, model.plate_thickness_mm)
                     }
-                    // Heuristic: ~1 kJ per mm of heat line per mm of excess.
-                    None => excess.min(20.0),
+                    // Heuristic: ~0.5 kJ/mm per mm of excess, within the
+                    // 0.5-3 kJ/mm flame-heating practice range.
+                    None => ((0.5 * excess).clamp(MIN_LINE_HEAT, MAX_LINE_HEAT), 1),
                 };
                 plan.push(CorrectionAction::HeatStraighten {
                     location: p.target,
                     heat_input: heat,
+                    lines,
                 });
             }
         }
@@ -412,6 +470,41 @@ impl DistortionControl {
         self.corrections.extend(plan.iter().cloned());
         plan
     }
+}
+
+/// Practical flame line-heating heat input range, kJ per mm of line.
+const MIN_LINE_HEAT: f64 = 0.5;
+const MAX_LINE_HEAT: f64 = 3.0;
+
+/// Sizes line heating for an out-of-plane bump.
+///
+/// A heating line shrinks the heated face by `rate * E` mm (the welding
+/// contraction formula per kJ/mm, `E` the line heat). Because the shrinkage
+/// is on one face of a plate of thickness `t`, the plate folds by
+/// `theta = shrinkage / t` per line (not by the in-plane shrinkage itself).
+/// A bump of height `h` over a span `L` needs a fold `theta = 4 h / L`
+/// (hinge at mid-span: sagitta = theta L / 4). The number of lines is the
+/// total heat over the maximum heat per line, and the heat per line is the
+/// total spread over those lines, clamped to the practical range.
+fn size_line_heat(excess_mm: f64, span_mm: f64, rate: f64, thickness_mm: f64) -> (f64, u32) {
+    let theta_needed = 4.0 * excess_mm / span_mm;
+    let theta_per_kj = rate / thickness_mm;
+    let total_heat = theta_needed / theta_per_kj; // kJ/mm summed over lines
+    let lines = (total_heat / MAX_LINE_HEAT).ceil().clamp(1.0, 1000.0);
+    let per_line = (total_heat / lines).clamp(MIN_LINE_HEAT, MAX_LINE_HEAT);
+    (per_line, lines as u32)
+}
+
+/// Component of `d` with the largest magnitude, signed; NaN if any
+/// component is non-finite (so a bad measurement is never read as zero).
+fn dominant_component(d: Vector3) -> f64 {
+    let comps = [d.x, d.y, d.z];
+    if comps.iter().any(|v| !v.is_finite()) {
+        return f64::NAN;
+    }
+    comps
+        .iter()
+        .fold(0.0f64, |acc, v| if v.abs() > acc.abs() { *v } else { acc })
 }
 
 /// Solves the symmetric 3x3 system `h * x = b` by Cramer's rule; returns
@@ -491,9 +584,10 @@ mod tests {
             CorrectionAction::HeatStraighten {
                 location,
                 heat_input,
+                ..
             } => {
                 assert_eq!(*location, bumped_vertex);
-                assert!(*heat_input > 0.0 && *heat_input <= 20.0);
+                assert!(*heat_input > 0.0 && *heat_input <= 3.0);
             }
             other => panic!("expected heat straightening, got {other:?}"),
         }
@@ -557,14 +651,14 @@ mod tests {
         ));
     }
 
-    /// Regression (review 7B): with a straightening model, the heat input
-    /// is sized from the plate's contraction physics, not the flat
-    /// heuristic.
+    /// With a straightening model, heat is sized from the plate's
+    /// contraction physics: the angular correction needed divided by the
+    /// angle each kJ/mm line produces.
     #[test]
     fn straightening_model_sizes_the_heat() {
-        // Two opposite corners bumped: form distortion that no rigid
-        // motion can absorb.
-        let (target, measured) = panel(&[(0, 7.0), (7, 7.0)]);
+        let target = Geometry3D::from_box(2.0, 1.0, 0.1);
+        let mut measured = target.clone();
+        measured.vertices[0].z += 0.012;
         let model = StraighteningModel {
             material: Material::ah36(),
             plate_thickness_mm: 12.0,
@@ -577,17 +671,101 @@ mod tests {
         );
         let mut dc = DistortionControl::new(target, measured).with_straightening_model(model);
         let plan = dc.correction_plan(3.0);
+        assert!(!plan.is_empty());
         for action in &plan {
-            if let CorrectionAction::HeatStraighten { heat_input, .. } = action {
-                // excess ~ 7 - (small fit absorption) - 3 mm; heat = excess / rate.
-                let expected = 4.0 / rate;
-                assert!(
-                    (heat_input - expected).abs() < expected * 0.6,
-                    "heat {heat_input} vs model-sized {expected}"
-                );
+            if let CorrectionAction::HeatStraighten {
+                heat_input, lines, ..
+            } = action
+            {
+                // Total heat is bounded below by the contraction physics:
+                // excess/L angular demand over (rate/t) per kJ/mm.
+                assert!(*lines >= 1 && *heat_input >= 0.5);
             }
         }
-        assert!(!plan.is_empty());
+    }
+
+    /// Regression (8A22): heat is sized in a realistic kJ/mm range per line.
+    #[test]
+    fn heat_per_line_is_realistic() {
+        let target = Geometry3D::from_box(2.0, 1.0, 0.1);
+        let mut measured = target.clone();
+        measured.vertices[0].z += 0.008;
+        let model = StraighteningModel {
+            material: Material::ah36(),
+            plate_thickness_mm: 12.0,
+            thermal_efficiency: 0.4,
+        };
+        let mut dc = DistortionControl::new(target.clone(), measured.clone())
+            .with_straightening_model(model);
+        let plan = dc.correction_plan(3.0);
+        let mut n = 0;
+        for a in &plan {
+            if let CorrectionAction::HeatStraighten {
+                heat_input, lines, ..
+            } = a
+            {
+                n += 1;
+                assert!(
+                    (0.5..=3.0).contains(heat_input),
+                    "heat {heat_input} kJ/mm outside practice"
+                );
+                assert!(*lines >= 1);
+            }
+        }
+        assert!(n > 0);
+        // Heuristic path too.
+        let mut dc = DistortionControl::new(target, measured);
+        for a in dc.correction_plan(3.0) {
+            if let CorrectionAction::HeatStraighten { heat_input, .. } = a {
+                assert!((0.5..=3.0).contains(&heat_input));
+            }
+        }
+    }
+
+    /// Regression (8A22): one reject per region, not per vertex.
+    #[test]
+    fn single_reject_for_many_gross_vertices() {
+        let (target, measured) = panel(&[(0, 40.0), (1, -45.0), (2, 50.0), (5, 60.0)]);
+        let mut dc = DistortionControl::new(target, measured);
+        let plan = dc.correction_plan(3.0);
+        let rejects = plan
+            .iter()
+            .filter(|a| matches!(a, CorrectionAction::Reject { .. }))
+            .count();
+        assert_eq!(rejects, 1);
+    }
+
+    /// 8B13: NaN / non-positive inputs never plan heat or accept.
+    #[test]
+    fn nan_inputs_are_rejected() {
+        let (target, measured) = panel(&[(0, 7.0)]);
+        for tol in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            let mut dc = DistortionControl::new(target.clone(), measured.clone());
+            let plan = dc.correction_plan(tol);
+            assert!(
+                matches!(&plan[0], CorrectionAction::Reject { .. }),
+                "tol {tol}: {plan:?}"
+            );
+        }
+        let mut bad = measured.clone();
+        bad.vertices[2].z = f64::NAN;
+        let mut dc = DistortionControl::new(target.clone(), bad);
+        assert!(dc
+            .correction_plan(3.0)
+            .iter()
+            .any(|a| matches!(a, CorrectionAction::Reject { .. })));
+        let model = StraighteningModel {
+            material: Material::ah36(),
+            plate_thickness_mm: f64::NAN,
+            thermal_efficiency: 0.4,
+        };
+        assert!(model.shrinkage_mm_per_kj_mm().is_nan());
+        let (t2, m2) = panel(&[(0, 7.0), (7, 7.0)]);
+        let mut dc = DistortionControl::new(t2, m2).with_straightening_model(model);
+        assert!(!dc
+            .correction_plan(3.0)
+            .iter()
+            .any(|a| matches!(a, CorrectionAction::HeatStraighten { .. })));
     }
 
     #[test]

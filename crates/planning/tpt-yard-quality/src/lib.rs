@@ -102,6 +102,20 @@ pub struct InspectionPoint {
     pub criticality: u8,
     /// Timing: after which step of the activity ("post-weld", "post-paint").
     pub timing: String,
+    /// Method originally prescribed for the activity.
+    pub requested_method: NdtMethod,
+    /// True when `method` differs from `requested_method` because the
+    /// yard lacks the requested method.
+    pub substituted: bool,
+    /// False when the requested method is not in the yard's method list
+    /// (pressure/hydro tests keep their method and flag this instead of
+    /// being swapped for an NDT method).
+    pub method_available: bool,
+    /// Coverage actually achieved of the requested kind: a volumetric
+    /// requirement met only by a surface/visual method achieves 0 %.
+    pub effective_coverage_pct: f64,
+    /// Acceptance limit for volumetric indications, mm (from the criteria).
+    pub max_indication_mm: f64,
 }
 
 /// A tracked defect.
@@ -138,6 +152,20 @@ pub enum DefectType {
     Misalignment,
 }
 
+impl DefectType {
+    /// Planar (crack-like) defects are rejected regardless of size.
+    pub fn is_planar(self) -> bool {
+        matches!(self, DefectType::Cracking | DefectType::LackOfFusion)
+    }
+}
+
+fn is_volumetric_method(m: NdtMethod) -> bool {
+    matches!(
+        m,
+        NdtMethod::UltrasonicTesting | NdtMethod::RadiographicTesting
+    )
+}
+
 /// Dispositions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Disposition {
@@ -164,6 +192,10 @@ pub struct DefectReport {
     pub rejected: usize,
     /// Most frequent defect type, if any.
     pub dominant_defect: Option<DefectType>,
+    /// Ids of records whose recorded disposition violates the acceptance
+    /// criteria (planar defect not rejected, or volumetric indication
+    /// larger than `max_indication_mm` / non-finite accepted as-is).
+    pub nonconforming_ids: Vec<u64>,
 }
 
 /// The quality management system.
@@ -211,26 +243,45 @@ impl QualityManagement {
         let mut id = 1u64;
         for phase in build_phases {
             for a in &phase.activities {
+                // Non-finite or out-of-range criteria fall back to full coverage.
+                let crit_cov = if self.acceptance_criteria.coverage_pct.is_finite()
+                    && self.acceptance_criteria.coverage_pct > 0.0
+                {
+                    self.acceptance_criteria.coverage_pct.min(100.0)
+                } else {
+                    100.0
+                };
                 let (method, coverage, criticality, timing): (NdtMethod, f64, u8, &str) = match &a
                     .activity_type
                 {
-                    ActivityType::WeldBlock => (NdtMethod::UltrasonicTesting, 30.0, 1, "post-weld"),
-                    ActivityType::JoinBlock => {
-                        (NdtMethod::UltrasonicTesting, 30.0, 1, "post-erection")
-                    }
+                    ActivityType::WeldBlock => (
+                        NdtMethod::UltrasonicTesting,
+                        30.0_f64.min(crit_cov),
+                        1,
+                        "post-weld",
+                    ),
+                    ActivityType::JoinBlock => (
+                        NdtMethod::UltrasonicTesting,
+                        30.0_f64.min(crit_cov),
+                        1,
+                        "post-erection",
+                    ),
                     ActivityType::Outfit {
                         system: tpt_yard_core::OutfitSystem::Piping { .. },
-                    } => (NdtMethod::DyePenetrantTesting, 100.0, 2, "post-install"),
+                    } => (NdtMethod::DyePenetrantTesting, crit_cov, 2, "post-install"),
                     ActivityType::Test {
                         test_type:
                             tpt_yard_core::TestType::Pressure | tpt_yard_core::TestType::Hydrostatic,
-                    } => (NdtMethod::PressureTesting, 100.0, 1, "on completion"),
+                    } => (NdtMethod::PressureTesting, crit_cov, 1, "on completion"),
                     _ => (NdtMethod::VisualInspection, 100.0, 3, "on completion"),
                 };
                 // Only prescribe methods the yard can actually perform;
                 // degrade to the best available (visual always is).
-                let method = if self.ndt_methods.contains(&method) {
-                    method
+                let requested = method;
+                let available = self.ndt_methods.contains(&requested);
+                let is_test = matches!(requested, NdtMethod::PressureTesting);
+                let method = if available || is_test {
+                    requested
                 } else {
                     [
                         NdtMethod::UltrasonicTesting,
@@ -243,6 +294,12 @@ impl QualityManagement {
                     .find(|m| self.ndt_methods.contains(m))
                     .unwrap_or(NdtMethod::VisualInspection)
                 };
+                let effective = if is_volumetric_method(requested) && !is_volumetric_method(method)
+                {
+                    0.0
+                } else {
+                    coverage
+                };
                 plan.push(InspectionPoint {
                     id,
                     activity: a.id,
@@ -251,6 +308,11 @@ impl QualityManagement {
                     coverage_pct: coverage,
                     criticality,
                     timing: timing.to_string(),
+                    requested_method: requested,
+                    substituted: method != requested,
+                    method_available: available,
+                    effective_coverage_pct: effective,
+                    max_indication_mm: self.acceptance_criteria.max_indication_mm,
                 });
                 id += 1;
             }
@@ -271,19 +333,30 @@ impl QualityManagement {
             b.1.cmp(&a.1)
                 .then(format!("{:?}", a.0).cmp(&format!("{:?}", b.0)))
         });
-        let repairs = records
-            .iter()
-            .filter(|r| {
-                matches!(
-                    r.disposition,
-                    Disposition::Repair | Disposition::RepairAndReinspect
-                )
-            })
-            .count();
-        let rejected = records
-            .iter()
-            .filter(|r| matches!(r.disposition, Disposition::Reject))
-            .count();
+        let max = self.acceptance_criteria.max_indication_mm;
+        let mut repairs = 0usize;
+        let mut rejected = 0usize;
+        let mut nonconforming_ids = Vec::new();
+        for r in records {
+            // Effective disposition under the acceptance criteria.
+            let eff = if r.defect_type.is_planar() {
+                Disposition::Reject
+            } else if r.disposition == Disposition::AcceptAsIs
+                && (!r.size_mm.is_finite() || !max.is_finite() || r.size_mm > max)
+            {
+                Disposition::Repair
+            } else {
+                r.disposition
+            };
+            if eff != r.disposition {
+                nonconforming_ids.push(r.id);
+            }
+            match eff {
+                Disposition::Repair | Disposition::RepairAndReinspect => repairs += 1,
+                Disposition::Reject => rejected += 1,
+                Disposition::AcceptAsIs => {}
+            }
+        }
         DefectReport {
             total: records.len(),
             repair_rate: if records.is_empty() {
@@ -294,6 +367,7 @@ impl QualityManagement {
             rejected,
             dominant_defect: by_type.first().map(|(t, _)| *t),
             by_type,
+            nonconforming_ids,
         }
     }
 }
@@ -400,6 +474,94 @@ mod tests {
         // 2 repairs of 4 findings.
         assert!((report.repair_rate - 0.5).abs() < 1e-9);
         assert_eq!(report.rejected, 1);
+    }
+
+    fn rec(id: u64, t: DefectType, size: f64, d: Disposition) -> DefectRecord {
+        DefectRecord {
+            id,
+            inspection_point: 1,
+            defect_type: t,
+            size_mm: size,
+            disposition: d,
+        }
+    }
+
+    #[test]
+    fn crack_accepted_as_is_is_rejected() {
+        let qm = QualityManagement::default();
+        let r = qm.defect_tracking(&[
+            rec(1, DefectType::Cracking, 0.1, Disposition::AcceptAsIs),
+            rec(2, DefectType::LackOfFusion, 0.2, Disposition::Repair),
+        ]);
+        assert_eq!(r.rejected, 2);
+        assert_eq!(r.nonconforming_ids, vec![1, 2]);
+        assert_eq!(r.repair_rate, 0.0);
+    }
+
+    #[test]
+    fn oversize_volumetric_cannot_be_accepted_as_is() {
+        let qm = QualityManagement::default(); // max 2.0 mm
+        let r = qm.defect_tracking(&[
+            rec(1, DefectType::Porosity, 5.0, Disposition::AcceptAsIs),
+            rec(2, DefectType::Porosity, 1.9, Disposition::AcceptAsIs),
+            rec(3, DefectType::Porosity, f64::NAN, Disposition::AcceptAsIs),
+        ]);
+        assert_eq!(r.nonconforming_ids, vec![1, 3]);
+        assert_eq!(r.rejected, 0);
+        assert!((r.repair_rate - 2.0 / 3.0).abs() < 1e-12);
+        // A tighter criterion flips the 1.9 mm indication too.
+        let mut tight = QualityManagement::default();
+        tight.acceptance_criteria.max_indication_mm = 1.0;
+        let r =
+            tight.defect_tracking(&[rec(1, DefectType::Porosity, 1.9, Disposition::AcceptAsIs)]);
+        assert_eq!(r.nonconforming_ids, vec![1]);
+    }
+
+    #[test]
+    fn criteria_coverage_drives_pressure_points() {
+        let mut qm = QualityManagement::default();
+        qm.acceptance_criteria.coverage_pct = 80.0;
+        let plan = qm.generate_inspection_plan(&panel_line());
+        assert_eq!(plan[2].coverage_pct, 80.0); // piping
+        assert_eq!(plan[3].coverage_pct, 80.0); // hydro
+        assert_eq!(plan[0].coverage_pct, 30.0); // sampled butt
+        assert_eq!(plan[0].max_indication_mm, 2.0);
+        qm.acceptance_criteria.coverage_pct = 10.0;
+        let plan = qm.generate_inspection_plan(&panel_line());
+        assert_eq!(plan[0].coverage_pct, 10.0);
+    }
+
+    #[test]
+    fn pressure_test_never_silently_becomes_ndt() {
+        let mut qm = QualityManagement {
+            ndt_methods: vec![NdtMethod::VisualInspection],
+            ..Default::default()
+        };
+        let plan = qm.generate_inspection_plan(&panel_line());
+        assert_eq!(plan[3].method, NdtMethod::PressureTesting);
+        assert!(!plan[3].substituted);
+        assert!(!plan[3].method_available);
+        // UT substituted by visual: reported, volumetric coverage is zero.
+        assert_eq!(plan[0].method, NdtMethod::VisualInspection);
+        assert!(plan[0].substituted);
+        assert_eq!(plan[0].requested_method, NdtMethod::UltrasonicTesting);
+        assert_eq!(plan[0].effective_coverage_pct, 0.0);
+        // UT -> RT is like for like.
+        qm.ndt_methods = vec![NdtMethod::RadiographicTesting];
+        let plan = qm.generate_inspection_plan(&panel_line());
+        assert!(plan[0].substituted);
+        assert_eq!(plan[0].effective_coverage_pct, 30.0);
+    }
+
+    #[test]
+    fn nan_criteria_never_accept() {
+        let mut qm = QualityManagement::default();
+        qm.acceptance_criteria.max_indication_mm = f64::NAN;
+        qm.acceptance_criteria.coverage_pct = f64::NAN;
+        let r = qm.defect_tracking(&[rec(1, DefectType::Porosity, 0.1, Disposition::AcceptAsIs)]);
+        assert_eq!(r.nonconforming_ids, vec![1]);
+        let plan = qm.generate_inspection_plan(&panel_line());
+        assert_eq!(plan[3].coverage_pct, 100.0);
     }
 
     #[test]
