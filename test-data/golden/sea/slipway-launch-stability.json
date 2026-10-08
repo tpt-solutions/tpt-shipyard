@@ -15,12 +15,12 @@
     "breadth_m": 20.0
   },
   "expected": {
-    "sliding_velocity_ms": 8.729,
+    "sliding_velocity_ms": 2.6174,
     "full_contact_pressure_mpa": 0.16328,
     "pivot_pressure_mpa": 0.46393,
     "tip_up_risk": false,
     "entry_angle_deg": 3.0,
-    "slamming_pressure_mpa": 0.0004278,
+    "slamming_pressure_mpa": 0.000038467,
     "launch_draft_m": 2.71,
     "safe": true
   },
@@ -28,5 +28,5 @@
     "relative": 0.002,
     "note": "closed-form statics: exact within rounding"
   },
-  "description": "Regenerated after the review 7B physics fixes, verified by hand: the pivot pressure now relieves buoyancy built up to the way end (F_b = 0.5 rho g Cb B t^2 sin(theta) = 20.63 MN, 52.6% of the weight at t = 70 m) and divides by the total way width only (the old value double-counted the way count); the slamming pressure uses the vertical entry velocity component v*sin(theta). Sliding velocity, full-contact pressure and launch draft are unchanged closed-form statics."
+  "description": "Regenerated after the review 7B physics fixes, verified by hand: the pivot pressure now relieves buoyancy built up to the way end (F_b = 0.5 rho g Cb B t^2 sin(theta) = 20.63 MN, 52.6% of the weight at t = 70 m) and divides by the total way width only (the old value double-counted the way count); the slamming pressure uses the vertical entry velocity component v*sin(theta). Full-contact pressure and launch draft are unchanged closed-form statics. Re-derived for review 8A19: the sliding velocity now comes from the same buoyancy-relief model as the dynamic launch (the buoyancy-free energy balance gave 8.729 m/s, 3x too fast). Hand bound: buoyancy fraction beta = k s^2, k = rho Cb B sin(th)/W = 2.1458e-4 /m^2, reaches 1 at s_f = 68.27 m, so the drag-free energy balance v^2 = 2 g (sin th - mu cos th)(2 s_f/3) = 28.90 gives v <= 5.376 m/s; water drag (0.5 rho 0.8 B s sin(th) v^2) lowers it to 2.6174 m/s (independent re-implementation of the ODE at dt = 0.02; 2.6179 at dt = 0.005). Slamming = 0.5 * 1025 * (2.6174 * sin 3deg)^2 * 4 / 1e6 = 3.8467e-5 MPa."
 }
