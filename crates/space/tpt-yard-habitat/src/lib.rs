@@ -105,6 +105,9 @@ pub struct HabitatDesigner {
     pub custom_radius_m: f64,
     /// Minimum practical shell gauge, mm (fabrication limit; default 3 mm).
     pub min_shell_thickness_mm: f64,
+    /// Cabin pressure, Pa (default 101 325 Pa, 1 atm). Sizes the pressure
+    /// hoop load `p r / t`; set 0 for an unpressurised spin-only design.
+    pub cabin_pressure_pa: f64,
 }
 
 impl HabitatDesigner {
@@ -115,7 +118,19 @@ impl HabitatDesigner {
             material,
             custom_radius_m: 0.0,
             min_shell_thickness_mm: 3.0,
+            cabin_pressure_pa: 101_325.0,
         }
+    }
+
+    /// Builder: cabin pressure, Pa (negative or non-finite values clamp to 0).
+    #[must_use]
+    pub fn with_cabin_pressure_pa(mut self, pressure_pa: f64) -> Self {
+        self.cabin_pressure_pa = if pressure_pa.is_finite() {
+            pressure_pa.max(0.0)
+        } else {
+            0.0
+        };
+        self
     }
 
     /// Builder: explicit radius for [`HabitatType::Custom`] sizing.
@@ -156,11 +171,25 @@ impl HabitatDesigner {
 
     /// Structural sizing of the rotating pressure hull.
     ///
-    /// The ring carries its own centrifugal load: hoop area
-    /// `A = m * omega^2 * r / (2 pi sigma_allow)` (the tension of a spinning
-    /// ring distributed over the circumference), and the shell thickness
-    /// follows for the habitat's circumference. `habitat_mass_kg` is the
-    /// *total* rotating mass (structure + outfit + air/water/soil).
+    /// Two loads share one wall thickness `t`:
+    ///
+    /// - spin: the rotating mass `habitat_mass_kg` (*total*: structure +
+    ///   outfit + air/water/soil) loads the shell as a ring tension
+    ///   `T = m omega^2 r / (2 pi)` spread along the carrying length `C`
+    ///   (tube circumference for a torus, `2 pi r` for sphere/ring, the
+    ///   cylinder *length* for an O'Neill cylinder): `sigma = T / (t C)`;
+    /// - cabin pressure: hoop `sigma = p r_p / t` (tube radius for a torus,
+    ///   cylinder radius, half of it for a sphere). Ring stations and custom
+    ///   geometry carry no tube dimension, so pressure is not sized for them.
+    ///
+    /// The stresses are added (conservative for a torus, where they act in
+    /// different wall directions): `t = (T/C + p r_p k) / sigma_allow`,
+    /// floored at the fabrication gauge.
+    ///
+    /// Structure mass = shell surface x thickness x density, with surface
+    /// `4 pi^2 R r` (torus), `2 pi R L + 2 pi R^2` (cylinder: shell plus two
+    /// end caps), `4 pi R^2` (sphere; also the placeholder envelope for ring
+    /// stations and custom geometry).
     pub fn structural_design(&self, habitat_mass_kg: f64, safety_factor: f64) -> StructuralDesign {
         let radius = match &self.habitat_type {
             HabitatType::ONeillCylinder { radius_m, .. }
@@ -180,34 +209,60 @@ impl HabitatDesigner {
 
         // Hoop tension of a spinning ring: T = m * omega^2 * r / (2 pi).
         let tension_n = habitat_mass_kg * omega * omega * radius / (2.0 * std::f64::consts::PI);
-        let ideal_area_m2 = tension_n / sigma_allow;
+        let pi = std::f64::consts::PI;
 
-        // The circumference of the shell that actually carries the hoop
-        // load: for a torus that is the *tube* (minor) circumference — the
-        // major ring length carries no hoop tension of the spin — while
-        // cylinders, spheres and ring stations carry it around the main
-        // circumference.
-        let carrying_circumference = match &self.habitat_type {
+        // (carrying length of the spin tension, pressure line load p*r_p*k
+        // in N/m, shell surface area in m2) per archetype.
+        let (carrying_len, pressure_line_load, surface_m2) = match &self.habitat_type {
             HabitatType::StanfordTorus {
-                tube_diameter_m, ..
-            } => std::f64::consts::PI * tube_diameter_m.max(1e-3),
-            _ => 2.0 * std::f64::consts::PI * radius,
+                radius_m,
+                tube_diameter_m,
+            } => {
+                let d = tube_diameter_m.max(1e-3);
+                (
+                    pi * d,
+                    self.cabin_pressure_pa * d / 2.0,
+                    4.0 * pi * pi * radius_m * d / 2.0,
+                )
+            }
+            HabitatType::ONeillCylinder { radius_m, length_m } => {
+                let len = if *length_m > 0.0 {
+                    *length_m
+                } else {
+                    2.0 * pi * radius_m
+                };
+                (
+                    len,
+                    self.cabin_pressure_pa * radius_m,
+                    2.0 * pi * radius_m * len + 2.0 * pi * radius_m * radius_m,
+                )
+            }
+            HabitatType::BernalSphere { radius_m } => (
+                2.0 * pi * radius_m,
+                0.5 * self.cabin_pressure_pa * radius_m,
+                4.0 * pi * radius_m * radius_m,
+            ),
+            HabitatType::RingStation { .. } | HabitatType::Custom => {
+                (2.0 * pi * radius, 0.0, 4.0 * pi * radius * radius)
+            }
         };
 
-        // Round the shell up to the fabrication minimum gauge; the
-        // utilization below is then a *real* margin, not a tautological 1.
-        let thickness_m =
-            (ideal_area_m2 / carrying_circumference).max(self.min_shell_thickness_mm / 1000.0);
-        let area_m2 = thickness_m * carrying_circumference;
+        // Wall that just meets the allowable under spin + pressure, rounded
+        // up to the fabrication minimum gauge so the utilization below is a
+        // real margin, not a tautological 1.
+        let thickness_m = ((tension_n / carrying_len + pressure_line_load) / sigma_allow)
+            .max(self.min_shell_thickness_mm / 1000.0);
 
-        let stress_mpa = (tension_n / area_m2) / 1e6;
-        let utilization = stress_mpa / sigma_allow;
+        let spin_stress_pa = tension_n / (thickness_m * carrying_len);
+        let pressure_stress_pa = pressure_line_load / thickness_m;
+        let stress_mpa = (spin_stress_pa + pressure_stress_pa) / 1e6;
+        let utilization = stress_mpa * 1e6 / sigma_allow;
 
         StructuralDesign {
             shell_thickness_mm: thickness_m * 1000.0,
             hoop_stress_mpa: stress_mpa,
             utilization,
-            structure_mass_kg: area_m2 * carrying_circumference * self.material.density_kg_m3,
+            structure_mass_kg: surface_m2 * thickness_m * self.material.density_kg_m3,
         }
     }
 }
@@ -267,7 +322,9 @@ mod tests {
 
     #[test]
     fn structural_design_is_self_consistent() {
-        let d = designer(100.0);
+        // Spin-only design (no cabin pressure) so the 3 mm gauge floor is
+        // what this test exercises.
+        let d = designer(100.0).with_cabin_pressure_pa(0.0);
         // Small habitat: the 3 mm fabrication minimum gauge floors the
         // shell, so the utilization is a real (low) margin, not a
         // tautological 1.0 (review 7B).
@@ -277,12 +334,15 @@ mod tests {
         assert!(small.structure_mass_kg > 0.0);
 
         // Heavier habitat beyond the gauge: thicker shell, and the
-        // utilization rises toward (but never tautologically reaches) 1.
+        // utilization is 1 once the wall is sized by stress rather than
+        // by the gauge (utilization = stress / allowable, both in Pa; the
+        // old code divided MPa by Pa and reported ~1e-6).
         let design = d.structural_design(5e8, 2.0);
         assert!(design.shell_thickness_mm > 3.0);
+        assert!((design.utilization - 1.0).abs() < 1e-9, "{design:?}");
+        assert!(small.utilization > 0.0 && small.utilization < design.utilization);
         let heavy = d.structural_design(2.5e9, 2.0);
         assert!(heavy.shell_thickness_mm > design.shell_thickness_mm);
-        assert!(heavy.utilization > design.utilization);
         assert!(heavy.utilization <= 1.0 + 1e-9);
         // Higher safety factor: thicker shell.
         let safer = d.structural_design(5e8, 4.0);
@@ -320,6 +380,68 @@ mod tests {
             .with_custom_radius_m(250.0)
             .structural_design(1e6, 2.0);
         assert!(custom.shell_thickness_mm > 0.0);
+    }
+
+    /// Regression (8A18): structure mass = surface x thickness x density.
+    /// Torus R = 100 m, tube d = 20 m (r = 10 m), no pressure, m = 5e8 kg,
+    /// SF 2, AA5083 (215 MPa, 2660 kg/m3), by hand: omega^2 = 9.81/100;
+    /// T = 5e8 * 0.0981 * 100 / (2 pi) = 7.8067e8 N; sigma_allow = 107.5
+    /// MPa; A = 7.2622 m2; C = pi d = 62.832 m; t = 0.11558 m; surface =
+    /// 4 pi^2 R r = 39478.4 m2; mass = 39478.4 * 0.11558 * 2660 = 1.2137e7
+    /// kg (the old t C^2 rho formula gave 1.2137e6, 10x low).
+    #[test]
+    fn torus_mass_uses_the_real_surface_area() {
+        let d = designer(100.0).with_cabin_pressure_pa(0.0);
+        let r = d.structural_design(5e8, 2.0);
+        assert!((r.shell_thickness_mm - 115.58).abs() < 0.1, "{r:?}");
+        assert!(
+            (r.structure_mass_kg - 1.2137e7).abs() < 1.2137e7 * 2e-3,
+            "mass {}",
+            r.structure_mass_kg
+        );
+    }
+
+    /// Regression (8A18): cabin pressure hoop load. Torus tube r = 10 m, no
+    /// spin mass, SF 2, 1 atm: t = p r SF / sigma_y = 101325 * 10 * 2 /
+    /// 215e6 = 9.4256 mm; hoop stress p r / t = 107.5 MPa (the allowable),
+    /// utilization 1; mass = 4 pi^2 * 100 * 10 * t * 2660 = 9.898e5 kg.
+    #[test]
+    fn cabin_pressure_hoop_sizes_the_tube() {
+        let r = designer(100.0).structural_design(0.0, 2.0);
+        assert!((r.shell_thickness_mm - 9.4256).abs() < 1e-3, "{r:?}");
+        assert!((r.hoop_stress_mpa - 107.5).abs() < 0.01, "{r:?}");
+        assert!((r.utilization - 1.0).abs() < 1e-9);
+        assert!(
+            (r.structure_mass_kg - 9.898e5).abs() < 9.898e5 * 2e-3,
+            "mass {}",
+            r.structure_mass_kg
+        );
+    }
+
+    /// Regression (8A18): `length_m` is used. Cylinder R = 50 m, L = 200 m,
+    /// SF 2, no spin mass, 1 atm: t = 101325 * 50 * 2 / 215e6 = 47.128 mm;
+    /// surface = 2 pi R L + 2 pi R^2 = 62832 + 15708 = 78540 m2; mass =
+    /// 78540 * 0.047128 * 2660 = 9.846e6 kg. A longer cylinder weighs more.
+    #[test]
+    fn cylinder_mass_uses_length_and_end_caps() {
+        let cyl = |l: f64| {
+            HabitatDesigner::new(
+                HabitatType::ONeillCylinder {
+                    radius_m: 50.0,
+                    length_m: l,
+                },
+                Material::aa5083(),
+            )
+            .structural_design(0.0, 2.0)
+        };
+        let r = cyl(200.0);
+        assert!((r.shell_thickness_mm - 47.128).abs() < 0.01, "{r:?}");
+        assert!(
+            (r.structure_mass_kg - 9.846e6).abs() < 9.846e6 * 2e-3,
+            "mass {}",
+            r.structure_mass_kg
+        );
+        assert!(cyl(400.0).structure_mass_kg > r.structure_mass_kg);
     }
 
     #[test]
