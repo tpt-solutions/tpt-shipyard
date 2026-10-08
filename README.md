@@ -6,6 +6,16 @@ A fully open-source, MIT-licensed computational engine for vehicle construction:
 
 **Build Anything, Anywhere. Sea or Space. No Gravity Constraints. No Proprietary Lock-in.**
 
+### Try it without installing Rust
+
+- **Prebuilt binaries** of the `tpt-yard` CLI (Linux, macOS, Windows) are attached to each
+  [GitHub release](https://github.com/tpt-solutions/tpt-shipyard/releases) with a `SHA256SUMS` file; unpack and run
+  `tpt-yard --help`.
+- **Docker** (builds the CLI from source; the reference data is inside the image):
+  `docker build -t tpt-yard . && docker run --rm tpt-yard plan test-data/hull-blocks/container-ship-140m.json`
+- **In the browser:** the [WASM dashboard demo](https://tpt-solutions.github.io/tpt-shipyard/) and the
+  [book](https://tpt-solutions.github.io/tpt-shipyard/book/) (once Pages is enabled for the repository).
+
 ```text
 ┌─────────────────────────────────────────────────────────────┐
 │              THE VEHICLE LIFECYCLE STACK                     │
@@ -67,7 +77,7 @@ deepen). **Stand-in** = a thin, honest bridge awaiting the companion
 | `tpt-yard-transport-link` | Vehicle design ⇄ construction bridge | Stand-in (awaits the `tpt-transport` substrate) |
 | `tpt-yard-process-link` | Process engineering bridge | Stand-in (awaits the `tpt-process` substrate) |
 | `tpt-yard-earth-link` | Weather/sea-state bridge | Stand-in (awaits the `tpt-earth` substrate) |
-| `tpt-yard-cli` | CLI: `validate` / `plan` / `schedule` / `risk` / `report` / `new` / `html-report` / `pdf-report` | Done |
+| `tpt-yard-cli` | CLI: `validate` / `plan` / `export` / `stability` / `new-hull` / `import-hull` / `schedule` / `risk` / `report` / `new` / `html-report` / `pdf-report` (`tpt-yard --help`; exit codes 0 ok, 1 check failed, 2 usage, 3 runtime) | Done |
 | `tpt-yard` | Facade: one dependency, curated prelude, feature flags | Done |
 | `tpt-yard-wasm` | WebAssembly bindings for dashboards | Simplified model (browser tests in CI; 3-D three.js dashboard shipped) |
 | `tpt-yard-py` | Python bindings (PyO3; detached from the workspace build) | First slice (DigitalTwin + HullForm; CI job exercises both) |
@@ -197,7 +207,7 @@ construction — whether in a drydock in Busan or a robotic assembly bay at Eart
 
 Benevolent Dictator + public RFC process. See [GOVERNANCE.md](GOVERNANCE.md).
 Releases follow SemVer on a 6-week cadence — see [RELEASES.md](RELEASES.md).
-Roadmap tracking happens on the public GitHub Projects board linked from the repository.
+The delivery plan is tracked in [docs/roadmap.md](docs/roadmap.md); a GitHub Projects board will mirror it once the repository is public.
 
 ## Security
 

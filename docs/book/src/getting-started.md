@@ -1,6 +1,6 @@
 # Getting Started in 10 Minutes
 
-This chapter takes you from `cargo install` to a full construction plan for
+This chapter takes you from a fresh clone to a full construction plan for
 a 140 m container ship. Every output shown is what the current workspace
 actually prints (regenerate with the shown commands if in doubt).
 
@@ -72,8 +72,12 @@ Templates: `container-ship`, `submarine`, `orbital-truss`, `habitat`,
 
 Add the facade crate:
 
-```sh
-cargo add tpt-yard
+Nothing is published on crates.io yet, so depend on the repository (or a
+path checkout) instead of `cargo add tpt-yard`:
+
+```toml
+[dependencies]
+tpt-yard = { git = "https://github.com/tpt-solutions/tpt-shipyard" }
 ```
 
 ```rust

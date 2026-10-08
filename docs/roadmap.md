@@ -1,8 +1,8 @@
 # tpt-shipyard Roadmap
 
-This file mirrors the public **GitHub Projects** roadmap board for
-`tpt-shipyard` (linked from the repository sidebar). The board is the live
-tracker; this document is the durable, in-repo snapshot of the delivery plan.
+This file is the durable, in-repo snapshot of the delivery plan. A public
+**GitHub Projects** board will mirror it (and become the live tracker) once the
+repository is public; until then this document is the source of truth.
 
 ## Board columns
 
