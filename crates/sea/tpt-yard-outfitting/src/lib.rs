@@ -3,7 +3,9 @@
 //! [`OutfittingPlan`] holds the outfit systems and their 3D routes.
 //! [`OutfittingPlan::collision_detection`] checks route-against-route and
 //! route-against-hull clashes (segment-to-segment distance with a
-//! clearance, after a bounding-box screen);
+//! clearance, after a bounding-box screen). The "hull" is the axis-aligned
+//! bounding box of the hull mesh, not its curved surface (see
+//! [`OutfittingPlan::collision_detection`]);
 //! [`OutfittingPlan::installation_sequence`] orders the work — large
 //! systems first, smaller routing after (the "big items in first" doctrine
 //! of pre-outfitted block construction).
@@ -33,7 +35,7 @@
 //! });
 //!
 //! let hull = Geometry3D::from_box(60.0, 12.0, 12.0);
-//! let clashes = plan.collision_detection(&hull, 0.1);
+//! let clashes = plan.collision_detection(&hull, 0.1).expect("valid plan");
 //! assert_eq!(clashes.len(), 1); // the route crossing, not the hull wall
 //! assert_eq!(clashes[0].between, (0, 1));
 //! ```
@@ -120,6 +122,42 @@ pub struct OutfittingPlan {
     pub precedes: Vec<(usize, usize)>,
 }
 
+/// Why a plan cannot be checked for clashes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PlanError {
+    /// A route names a system index that does not exist:
+    /// `(route index, system index)`.
+    RouteSystemOutOfRange(usize, usize),
+    /// A route has a NaN/infinite waypoint or a cross-section that is not
+    /// finite and positive: the route index.
+    InvalidRoute(usize),
+    /// The clearance is NaN, infinite or negative.
+    InvalidClearance,
+}
+
+impl fmt::Display for PlanError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PlanError::RouteSystemOutOfRange(r, s) => {
+                write!(f, "route {r} names a missing system {s}")
+            }
+            PlanError::InvalidRoute(r) => write!(
+                f,
+                "route {r} has a non-finite waypoint or a non-positive cross-section"
+            ),
+            PlanError::InvalidClearance => f.write_str("clearance must be finite and non-negative"),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+/// True when `x` is finite and strictly positive (rejects NaN, which every
+/// `x <= 0.0` guard lets through).
+fn finite_positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
 /// Why an installation sequence could not be built.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SequenceError {
@@ -166,6 +204,28 @@ impl OutfittingPlan {
         }
     }
 
+    /// Checks the plan is well-formed: every route names an existing
+    /// system and has finite waypoints and a finite positive cross-section.
+    ///
+    /// # Errors
+    ///
+    /// [`PlanError`] naming the first offending route.
+    pub fn validate(&self) -> Result<(), PlanError> {
+        for (i, r) in self.routes.iter().enumerate() {
+            if r.system >= self.systems.len() {
+                return Err(PlanError::RouteSystemOutOfRange(i, r.system));
+            }
+            if !finite_positive(r.cross_section_m)
+                || r.waypoints
+                    .iter()
+                    .any(|w| !(w.x.is_finite() && w.y.is_finite() && w.z.is_finite()))
+            {
+                return Err(PlanError::InvalidRoute(i));
+            }
+        }
+        Ok(())
+    }
+
     /// Detects clashes: route vs route and route outside the hull
     /// envelope.
     ///
@@ -174,12 +234,30 @@ impl OutfittingPlan {
     /// the polylines must exceed the sum of the half cross-sections plus
     /// `clearance_m`. Two L-shaped routes whose boxes overlap but whose
     /// runs never approach each other do **not** clash (the old one-box-
-    /// per-route check produced exactly those false clashes).
+    /// per-route check produced exactly those false clashes). **Every**
+    /// clashing segment pair is reported, one [`Collision`] each (a route
+    /// crossing another twice reports two clashes), and every waypoint
+    /// outside the hull envelope is reported.
+    ///
+    /// The hull envelope is the **axis-aligned bounding box of the hull
+    /// mesh** ([`Geometry3D::bounding_box`]), not the curved hull surface:
+    /// a route inside the box but outside a tapered or rounded hull is not
+    /// flagged here. Use it as a coarse containment screen only.
+    ///
+    /// # Errors
+    ///
+    /// [`PlanError`] when a route names a missing system, a route has
+    /// non-finite waypoints or a non-positive cross-section, or the
+    /// clearance is NaN, infinite or negative.
     pub fn collision_detection(
         &self,
         hull_geometry: &Geometry3D,
         clearance_m: f64,
-    ) -> Vec<Collision> {
+    ) -> Result<Vec<Collision>, PlanError> {
+        if !clearance_m.is_finite() || clearance_m < 0.0 {
+            return Err(PlanError::InvalidClearance);
+        }
+        self.validate()?;
         let hull_bb = hull_geometry.bounding_box();
         let mut collisions = Vec::new();
 
@@ -194,7 +272,7 @@ impl OutfittingPlan {
                     continue;
                 }
                 let limit = a.cross_section_m / 2.0 + b.cross_section_m / 2.0 + clearance_m;
-                if let Some(at) = segments_within(a, b, limit) {
+                for at in segments_within(a, b, limit) {
                     collisions.push(Collision {
                         between: (a.system, b.system),
                         at,
@@ -205,15 +283,14 @@ impl OutfittingPlan {
             // Route vs hull: every waypoint (inflated by the half
             // cross-section) must stay inside the envelope.
             let half = a.cross_section_m / 2.0;
-            let outside = a.waypoints.iter().find(|w| {
+            for w in a.waypoints.iter().filter(|w| {
                 !(w.x - half >= hull_bb.min.x
                     && w.x + half <= hull_bb.max.x
                     && w.y - half >= hull_bb.min.y
                     && w.y + half <= hull_bb.max.y
                     && w.z - half >= hull_bb.min.z
                     && w.z + half <= hull_bb.max.z)
-            });
-            if let Some(w) = outside {
+            }) {
                 collisions.push(Collision {
                     between: (a.system, usize::MAX),
                     at: *w,
@@ -221,7 +298,7 @@ impl OutfittingPlan {
                 });
             }
         }
-        collisions
+        Ok(collisions)
     }
 
     /// Installation order (review 7B leftover): a precedence-feasible
@@ -315,15 +392,16 @@ fn closest_point_on_segment(p0: Vector3, p1: Vector3, q: Vector3) -> Vector3 {
     p0 + d * t
 }
 
-/// If any segment pair of the two polylines comes within `limit`, returns
-/// an approximate clash location (the midpoint of the closest pair).
-fn segments_within(a: &Route, b: &Route, limit: f64) -> Option<Vector3> {
+/// Every segment pair of the two polylines that comes within `limit`, as
+/// approximate clash locations (the midpoint of each closest pair).
+fn segments_within(a: &Route, b: &Route, limit: f64) -> Vec<Vector3> {
     let limit2 = limit * limit;
+    let mut hits = Vec::new();
     for w in a.waypoints.windows(2) {
         for v in b.waypoints.windows(2) {
             let (pa, pb) = closest_points_between_segments(w[0], w[1], v[0], v[1]);
             if (pa - pb).dot(pa - pb) <= limit2 {
-                return Some((pa + pb) * 0.5);
+                hits.push((pa + pb) * 0.5);
             }
         }
     }
@@ -333,12 +411,12 @@ fn segments_within(a: &Route, b: &Route, limit: f64) -> Option<Vector3> {
             for wb in &b.waypoints {
                 let d = *wa - *wb;
                 if d.dot(d) <= limit2 {
-                    return Some((*wa + *wb) * 0.5);
+                    hits.push((*wa + *wb) * 0.5);
                 }
             }
         }
     }
-    None
+    hits
 }
 
 /// Closest points between two 3-D segments (standard clamped solving of
@@ -419,7 +497,7 @@ mod tests {
             cross_section_m: 0.2,
         });
         let hull = Geometry3D::from_box(60.0, 12.0, 12.0);
-        let clashes = p.collision_detection(&hull, 0.1);
+        let clashes = p.collision_detection(&hull, 0.1).unwrap();
         assert_eq!(clashes.len(), 1);
         assert_eq!(clashes[0].between, (0, 1));
         assert_eq!(clashes[0].kind, CollisionKind::SystemVsSystem);
@@ -439,7 +517,7 @@ mod tests {
             cross_section_m: 0.2,
         });
         let hull = Geometry3D::from_box(60.0, 12.0, 12.0);
-        assert!(p.collision_detection(&hull, 0.1).is_empty());
+        assert!(p.collision_detection(&hull, 0.1).unwrap().is_empty());
     }
 
     #[test]
@@ -454,7 +532,7 @@ mod tests {
             cross_section_m: 0.3,
         });
         let hull = Geometry3D::from_box(40.0, 12.0, 12.0);
-        let clashes = p.collision_detection(&hull, 0.1);
+        let clashes = p.collision_detection(&hull, 0.1).unwrap();
         assert_eq!(clashes.len(), 1);
         assert_eq!(clashes[0].kind, CollisionKind::SystemVsHull);
         assert_eq!(clashes[0].between, (0, usize::MAX));
@@ -527,12 +605,12 @@ mod tests {
             &p.routes[1].bounding_box()
         ));
         assert!(
-            p.collision_detection(&hull, 0.1).is_empty(),
+            p.collision_detection(&hull, 0.1).unwrap().is_empty(),
             "runs 2.5 m apart must not clash"
         );
         // Route B cutting across A at the same point does clash.
         p.routes[1].waypoints = vec![Vector3::new(10.0, -2.0, 2.0), Vector3::new(10.0, 2.0, 2.0)];
-        let clashes = p.collision_detection(&hull, 0.1);
+        let clashes = p.collision_detection(&hull, 0.1).unwrap();
         assert_eq!(clashes.len(), 1);
         assert_eq!(clashes[0].between, (0, 1));
     }
@@ -555,12 +633,12 @@ mod tests {
         });
         let hull = Geometry3D::from_box(60.0, 24.0, 12.0);
         assert!(
-            p.collision_detection(&hull, 0.1).is_empty(),
+            p.collision_detection(&hull, 0.1).unwrap().is_empty(),
             "0.75 m gap clears a 0.1 m allowance: {:?}",
-            p.collision_detection(&hull, 0.1)
+            p.collision_detection(&hull, 0.1).unwrap()
         );
         assert_eq!(
-            p.collision_detection(&hull, 1.0).len(),
+            p.collision_detection(&hull, 1.0).unwrap().len(),
             1,
             "a 1.0 m allowance engulfs the 0.75 m gap"
         );
@@ -576,5 +654,75 @@ mod tests {
         let bb = r.bounding_box();
         assert!((bb.extents().x - 1.0).abs() < 1e-12);
         assert!((bb.centre().z - 2.0).abs() < 1e-12);
+    }
+
+    /// Regression (8A28): every clashing segment pair is reported, not just
+    /// the first per route pair. A zig-zag route crosses a straight run
+    /// twice, at (5, 0, 2) and (15, 0, 2).
+    #[test]
+    fn all_clashes_per_pair_are_reported() {
+        let mut p = plan();
+        p.routes.push(Route {
+            system: 0,
+            waypoints: vec![Vector3::new(0.0, 0.0, 2.0), Vector3::new(20.0, 0.0, 2.0)],
+            cross_section_m: 0.3,
+        });
+        p.routes.push(Route {
+            system: 1,
+            waypoints: vec![
+                Vector3::new(5.0, -2.0, 2.0),
+                Vector3::new(5.0, 2.0, 2.0),
+                Vector3::new(15.0, 2.0, 2.0),
+                Vector3::new(15.0, -2.0, 2.0),
+            ],
+            cross_section_m: 0.2,
+        });
+        let hull = Geometry3D::from_box(60.0, 12.0, 12.0);
+        let clashes = p.collision_detection(&hull, 0.1).unwrap();
+        assert_eq!(clashes.len(), 2, "{clashes:?}");
+        let mut xs: Vec<f64> = clashes.iter().map(|c| c.at.x).collect();
+        xs.sort_by(f64::total_cmp);
+        assert!((xs[0] - 5.0).abs() < 1e-9 && (xs[1] - 15.0).abs() < 1e-9);
+    }
+
+    /// Regression (8A28/8B13): a route naming a missing system, a NaN
+    /// waypoint, a NaN cross-section or a bad clearance is an error.
+    #[test]
+    fn malformed_plans_are_errors() {
+        let hull = Geometry3D::from_box(60.0, 12.0, 12.0);
+        let route = |system: usize, x: f64, cross: f64| Route {
+            system,
+            waypoints: vec![Vector3::new(0.0, 0.0, 2.0), Vector3::new(x, 0.0, 2.0)],
+            cross_section_m: cross,
+        };
+        let mut p = plan();
+        p.routes.push(route(7, 10.0, 0.3));
+        assert_eq!(
+            p.collision_detection(&hull, 0.1),
+            Err(PlanError::RouteSystemOutOfRange(0, 7))
+        );
+        p.routes[0] = route(0, f64::NAN, 0.3);
+        assert_eq!(
+            p.collision_detection(&hull, 0.1),
+            Err(PlanError::InvalidRoute(0))
+        );
+        p.routes[0] = route(0, 10.0, f64::NAN);
+        assert_eq!(
+            p.collision_detection(&hull, 0.1),
+            Err(PlanError::InvalidRoute(0))
+        );
+        p.routes[0] = route(0, 10.0, 0.0);
+        assert_eq!(
+            p.collision_detection(&hull, 0.1),
+            Err(PlanError::InvalidRoute(0))
+        );
+        p.routes[0] = route(0, 10.0, 0.3);
+        for bad in [f64::NAN, f64::INFINITY, -0.1] {
+            assert_eq!(
+                p.collision_detection(&hull, bad),
+                Err(PlanError::InvalidClearance)
+            );
+        }
+        assert!(p.collision_detection(&hull, 0.1).is_ok());
     }
 }

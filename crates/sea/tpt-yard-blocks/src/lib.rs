@@ -4,9 +4,9 @@
 //! The canonical statics for distributing a hook load over lift points,
 //! used by the hull-erection planners, the structural lifting checks, and
 //! the block-lifting benchmark. Sling loads follow the lever rule for
-//! two-point picks; for three or more points an inverse-distance weighting
-//! distributes the CoG eccentricity (statically indeterminate — the
-//! convention is documented in RFC 0002).
+//! two-point picks; for three or more points the non-negative minimum-norm
+//! distribution that satisfies force and moment equilibrium about the CoG
+//! (statically indeterminate: the convention is documented in RFC 0002).
 //!
 //! # Example
 //!
@@ -56,15 +56,28 @@ pub struct SlingLoad {
     pub leg_tension_kn: f64,
 }
 
+/// True when `x` is finite and strictly positive (rejects NaN, which every
+/// `x <= 0.0` guard lets through).
+fn finite_positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
 /// Distributes a total vertical load over lift points as *shares* summing
-/// to 1.
+/// to 1, for a hook over the CoG projection.
 ///
-/// - 2 points: exact lever rule — the CoG projection is scalared onto the
-///   lift line, and the shares split at that point (planar Euclidean
-///   geometry, not a Manhattan proxy).
-/// - ≥ 3 points: inverse-distance weighting of the CoG offset (the
-///   documented convention; true multi-point statics are indeterminate
-///   without sling stiffnesses).
+/// - 1 point: the whole load.
+/// - 2 points: the exact lever rule: the CoG is projected onto the lift
+///   line (planar Euclidean geometry) and the shares split at that point.
+/// - 3 or more points: statically indeterminate (any non-negative shares
+///   that balance force and moment are admissible), so the **non-negative
+///   minimum-norm** solution of `Σ sᵢ = 1`, `Σ sᵢ (pᵢ − cog) = 0` (planar),
+///   `sᵢ ≥ 0` is taken: the smoothest distribution, which minimises
+///   `Σ sᵢ²` and hence the peak share. It is found exactly by enumerating
+///   supports (n ≤ 12) and keeping the feasible equality solution of least
+///   norm. A CoG outside the lift hull has no non-negative equilibrium
+///   (the pick tips: see [`cog_within_lifts`]); the shares then fall back
+///   to the clamped, renormalised unconstrained minimum-norm solution, for
+///   reporting only.
 ///
 /// Returns an empty vec if `lift_points` is empty.
 pub fn distribute_load_shares(
@@ -72,7 +85,27 @@ pub fn distribute_load_shares(
     cog: Vector3,
     lift_points: &[Vector3],
 ) -> Vec<f64> {
-    let n = lift_points.len();
+    let pts: Vec<(f64, f64)> = lift_points.iter().map(|p| (p.x, p.y)).collect();
+    statics_shares(&pts, (cog.x, cog.y))
+}
+
+/// True when the XY point lies on the segment `a`-`b` (within a tolerance
+/// of 1e-6 of the span, plus 1e-9 m).
+fn cog_near_segment(cog: Vector3, a: (f64, f64), b: (f64, f64)) -> bool {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq > 0.0 {
+        (((cog.x - a.0) * dx + (cog.y - a.1) * dy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dist = (cog.x - (a.0 + t * dx)).hypot(cog.y - (a.1 + t * dy));
+    dist <= 1e-9 + 1e-6 * len_sq.sqrt()
+}
+
+#[allow(clippy::needless_range_loop)] // 3x3 Gauss-Jordan reads clearer indexed
+fn statics_shares(pts: &[(f64, f64)], cog: (f64, f64)) -> Vec<f64> {
+    let n = pts.len();
     if n == 0 {
         return Vec::new();
     }
@@ -80,21 +113,137 @@ pub fn distribute_load_shares(
         return vec![1.0];
     }
     if n == 2 {
-        let u = lift_points[1] - lift_points[0];
-        let span_sq = u.dot(u);
-        if span_sq <= 1e-9 {
+        let (dx, dy) = (pts[1].0 - pts[0].0, pts[1].1 - pts[0].1);
+        let len_sq = dx * dx + dy * dy;
+        if len_sq <= 1e-9 {
             return vec![0.5, 0.5];
         }
-        let t = ((cog - lift_points[0]).dot(u) / span_sq).clamp(0.0, 1.0);
+        let t = (((cog.0 - pts[0].0) * dx + (cog.1 - pts[0].1) * dy) / len_sq).clamp(0.0, 1.0);
         return vec![1.0 - t, t];
     }
-    // Inverse-distance weighting (planar Euclidean distance).
-    let weights: Vec<f64> = lift_points
+    let scale = pts
         .iter()
-        .map(|p| 1.0 / ((p.x - cog.x).hypot(p.y - cog.y)).max(1e-3))
+        .map(|p| (p.0 - cog.0).hypot(p.1 - cog.1))
+        .fold(0.0_f64, f64::max);
+    if !scale.is_finite() || scale < 1e-12 {
+        return vec![1.0 / n as f64; n];
+    }
+    // Rows a_i = [1, dx/scale, dy/scale]; equilibrium is A s = [1, 0, 0].
+    let a: Vec<[f64; 3]> = pts
+        .iter()
+        .map(|p| [1.0, (p.0 - cog.0) / scale, (p.1 - cog.1) / scale])
         .collect();
-    let total: f64 = weights.iter().sum();
-    weights.iter().map(|w| w / total).collect()
+    let b = [1.0, 0.0, 0.0];
+
+    // Minimum-norm solution on a support: s = A_S^T lambda, G lambda = b,
+    // G = A_S A_S^T (3x3, possibly rank deficient but consistent).
+    let solve_support = |mask: u32| -> Option<Vec<f64>> {
+        let mut g = [[0.0_f64; 4]; 3];
+        for (i, ai) in a.iter().enumerate() {
+            if mask >> i & 1 == 1 {
+                for r in 0..3 {
+                    for c in 0..3 {
+                        g[r][c] += ai[r] * ai[c];
+                    }
+                }
+            }
+        }
+        for r in 0..3 {
+            g[r][3] = b[r];
+        }
+        let tol = 1e-10 * (g[0][0] + g[1][1] + g[2][2]).max(1e-300);
+        let mut lambda = [0.0_f64; 3];
+        let mut pivot_col = [usize::MAX; 3];
+        let mut row = 0;
+        for col in 0..3 {
+            if row == 3 {
+                break;
+            }
+            let (mut best, mut best_v) = (row, g[row][col].abs());
+            for r in row + 1..3 {
+                if g[r][col].abs() > best_v {
+                    best = r;
+                    best_v = g[r][col].abs();
+                }
+            }
+            if best_v <= tol {
+                continue;
+            }
+            g.swap(row, best);
+            for r in 0..3 {
+                if r != row {
+                    let f = g[r][col] / g[row][col];
+                    for c in col..4 {
+                        g[r][c] -= f * g[row][c];
+                    }
+                }
+            }
+            pivot_col[row] = col;
+            row += 1;
+        }
+        // Rows without a pivot must be consistent (0 = 0).
+        for r in row..3 {
+            if g[r][3].abs() > 1e-9 {
+                return None;
+            }
+        }
+        for r in 0..row {
+            let col = pivot_col[r];
+            lambda[col] = g[r][3] / g[r][col];
+        }
+        let s: Vec<f64> = a
+            .iter()
+            .enumerate()
+            .map(|(i, ai)| {
+                if mask >> i & 1 == 1 {
+                    ai[0] * lambda[0] + ai[1] * lambda[1] + ai[2] * lambda[2]
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        // Verify equilibrium (guards a numerically bad pivot).
+        let resid = (0..3)
+            .map(|r| {
+                let v: f64 = s.iter().zip(&a).map(|(si, ai)| si * ai[r]).sum();
+                (v - b[r]).abs()
+            })
+            .fold(0.0_f64, f64::max);
+        (resid < 1e-9).then_some(s)
+    };
+
+    if n <= 12 {
+        let mut best: Option<(f64, Vec<f64>)> = None;
+        for mask in 1u32..(1u32 << n) {
+            if let Some(s) = solve_support(mask) {
+                if s.iter().all(|&v| v >= -1e-12) {
+                    let norm: f64 = s.iter().map(|v| v * v).sum();
+                    if best.as_ref().is_none_or(|(bn, _)| norm < *bn - 1e-15) {
+                        best = Some((norm, s));
+                    }
+                }
+            }
+        }
+        if let Some((_, s)) = best {
+            return s.into_iter().map(|v| v.max(0.0)).collect();
+        }
+    }
+    // No non-negative equilibrium (CoG outside the lift hull, or too many
+    // points to enumerate): clamped, renormalised minimum-norm shares.
+    let all = (1u32 << n.min(31)) - 1;
+    let raw = if n <= 31 { solve_support(all) } else { None };
+    match raw {
+        Some(s) => {
+            let c: Vec<f64> = s.iter().map(|v| v.max(0.0)).collect();
+            let t: f64 = c.iter().sum();
+            if t > 0.0 {
+                c.iter().map(|v| v / t).collect()
+            } else {
+                vec![1.0 / n as f64; n]
+            }
+        }
+        None => vec![1.0 / n as f64; n],
+    }
 }
 
 /// Sling leg angles from the horizontal, in degrees, for a hook at `hook`
@@ -198,7 +347,7 @@ pub fn padeye_check(
     out_of_plane_deg: f64,
 ) -> PadeyeCheck {
     let mut notes = Vec::new();
-    let positive = |x: f64| x.is_finite() && x > 0.0;
+    let positive = finite_positive;
     let non_negative = |x: f64| x.is_finite() && x >= 0.0;
     let valid = load_kn.is_finite()
         && daf.is_finite()
@@ -319,7 +468,7 @@ pub struct SpreaderBeam {
 
 /// Check of a spreader beam under a total lift load with slings at a given
 /// head angle (from horizontal). Verifies beam compression (against yield
-/// AND Euler buckling with K = 1 pin-pin), and the head-fitting vertical
+/// AND column buckling on the Euler-yield curve, K = 1 pin-pin), and the head-fitting vertical
 /// components.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpreaderCheck {
@@ -327,7 +476,11 @@ pub struct SpreaderCheck {
     pub compression_kn: f64,
     /// Yield utilization of the beam section.
     pub yield_utilization: f64,
-    /// Euler buckling utilization (K = 1, pin-pin).
+    /// Column-buckling utilization (K = 1, pin-pin) against the bilinear
+    /// Euler-yield column curve: the capacity stress is
+    /// `min(pi² E / lambda², sigma_y)`, so a stocky beam (below the
+    /// transition slenderness `pi sqrt(E / sigma_y)`) is yield-governed
+    /// instead of being credited the unreachable Euler stress.
     pub buckling_utilization: f64,
     /// Vertical load at each head fitting, kN.
     pub head_vertical_kn: f64,
@@ -344,14 +497,35 @@ pub struct SpreaderCheck {
 ///
 /// Statics: each head carries `load/(2·sin α)` leg tension; its vertical
 /// component is `load/2`; the horizontal component `load/(2·tan α)`
-/// compresses the beam. Euler capacity uses K = 1 (pinned ends) with the
-/// practice 200 slenderness limit.
+/// compresses the beam. Column capacity is the bilinear Euler-yield curve
+/// with K = 1 (pinned ends) and the practice 200 slenderness limit.
 pub fn spreader_beam_check(
     beam: &SpreaderBeam,
     load_kn: f64,
     sling_angle_deg: f64,
 ) -> SpreaderCheck {
     let mut notes = Vec::new();
+    let valid = load_kn.is_finite()
+        && sling_angle_deg.is_finite()
+        && finite_positive(beam.span_m)
+        && finite_positive(beam.radius_of_gyration_m)
+        && finite_positive(beam.area_m2)
+        && finite_positive(beam.youngs_modulus_gpa)
+        && finite_positive(beam.yield_mpa);
+    if !valid {
+        // A NaN or non-physical input must never report a safe spreader.
+        return SpreaderCheck {
+            compression_kn: f64::NAN,
+            yield_utilization: f64::NAN,
+            buckling_utilization: f64::NAN,
+            head_vertical_kn: f64::NAN,
+            safe: false,
+            notes: vec![
+                "invalid input: load and angle must be finite and the beam properties finite and positive"
+                    .into(),
+            ],
+        };
+    }
     let alpha = sling_angle_deg.to_radians();
     let head_vertical = load_kn / 2.0;
     let compression = load_kn / (2.0 * alpha.tan().max(1e-6));
@@ -360,25 +534,22 @@ pub fn spreader_beam_check(
     let stress_mpa = compression * 1000.0 / (beam.area_m2 * 1.0e6);
     let u_yield = stress_mpa / beam.yield_mpa;
 
-    // Euler buckling: P_cr = pi^2 E I / L^2 = pi^2 E A r^2 / L^2, in kN.
-    // SI units throughout: E in Pa (GPa x 1e9), A in m^2, r/L in m.
-    let p_cr_kn = std::f64::consts::PI.powi(2)
-        * beam.youngs_modulus_gpa
-        * 1.0e9
-        * beam.area_m2
-        * beam.radius_of_gyration_m.powi(2)
-        / beam.span_m.powi(2)
-        / 1000.0;
-    let u_buckle = compression / p_cr_kn.max(1e-9);
-
+    // Bilinear Euler-yield column curve (as `check_member_buckling` in
+    // tpt-yard-structural): capacity stress = min(Euler, yield), screening
+    // grade (no residual-stress or imperfection knock-downs).
+    // Euler: sigma_cr = pi^2 E / lambda^2 with lambda = L / r (K = 1).
     let slenderness = beam.span_m / beam.radius_of_gyration_m.max(1e-6);
-    let mut safe = u_yield <= 1.0 && u_buckle <= 1.0;
-    if u_yield > 1.0 {
+    let e_mpa = beam.youngs_modulus_gpa * 1000.0;
+    let euler_mpa = std::f64::consts::PI.powi(2) * e_mpa / (slenderness * slenderness);
+    let capacity_mpa = euler_mpa.min(beam.yield_mpa);
+    let u_buckle = stress_mpa / capacity_mpa.max(1e-9);
+    let mut safe = !(u_yield.is_nan() || u_yield > 1.0 || u_buckle.is_nan() || u_buckle > 1.0);
+    if u_yield.is_nan() || u_yield > 1.0 {
         notes.push(format!("beam yield utilization {u_yield:.2} exceeds 1.0"));
     }
-    if u_buckle > 1.0 {
+    if u_buckle.is_nan() || u_buckle > 1.0 {
         notes.push(format!(
-            "Euler buckling utilization {u_buckle:.2} exceeds 1.0"
+            "column buckling utilization {u_buckle:.2} exceeds 1.0 (Euler-yield curve)"
         ));
     }
     if slenderness > 200.0 {
@@ -416,7 +587,15 @@ pub fn cog_uncertainty_envelope(
     uncertainty_m: f64,
     sling_angle_deg: f64,
 ) -> f64 {
-    let span = lift_span_m.max(1e-6);
+    // NaN or non-physical weight, span or angle: no envelope exists (NaN,
+    // which fails every comparison downstream, rather than a finite lie).
+    if !finite_positive(total_weight_kn)
+        || !finite_positive(lift_span_m)
+        || !finite_positive(sling_angle_deg)
+    {
+        return f64::NAN;
+    }
+    let span = lift_span_m;
     // The CoG cannot move past a lift point: beyond span/2 the whole load
     // sits on one point (share 1.0), never more.
     let u = if uncertainty_m.is_finite() {
@@ -450,8 +629,10 @@ pub fn legs_within_allowable(loads: &[SlingLoad], points: &[LiftPoint]) -> bool 
 }
 
 /// True if the CoG projects inside the **convex hull** of the lift points
-/// (the tipping check for a pick). A degenerate (collinear) point set
-/// checks the segment's bounding box, which is exact for a line.
+/// (the tipping check for a pick). A degenerate (one or two distinct, or
+/// all collinear) point set tests the distance from the CoG to the segment
+/// between the extreme points; the bounding box would pass a diagonal pick
+/// whose CoG is off the line.
 pub fn cog_within_lifts(cog: Vector3, lift_points: &[Vector3]) -> bool {
     if lift_points.is_empty() {
         return false;
@@ -460,13 +641,7 @@ pub fn cog_within_lifts(cog: Vector3, lift_points: &[Vector3]) -> bool {
     pts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     pts.dedup();
     if pts.len() < 3 {
-        let (min_x, max_x) = pts
-            .iter()
-            .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
-        let (min_y, max_y) = pts
-            .iter()
-            .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
-        return cog.x >= min_x && cog.x <= max_x && cog.y >= min_y && cog.y <= max_y;
+        return cog_near_segment(cog, pts[0], pts[pts.len() - 1]);
     }
     let cross = |o: (f64, f64), a: (f64, f64), b: (f64, f64)| {
         (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
@@ -489,7 +664,8 @@ pub fn cog_within_lifts(cog: Vector3, lift_points: &[Vector3]) -> bool {
     upper.pop();
     let hull: Vec<(f64, f64)> = lower.into_iter().chain(upper).collect();
     if hull.len() < 3 {
-        return false;
+        // All lifts collinear: the tip region is the extreme-points segment.
+        return cog_near_segment(cog, pts[0], pts[pts.len() - 1]);
     }
     // Ray-crossing point-in-polygon (the guard guarantees yi != yj).
     let (px, py) = (cog.x, cog.y);
@@ -534,7 +710,7 @@ pub fn pin_bending_check(
     material: &Material,
 ) -> PinCheck {
     let mut notes = Vec::new();
-    let positive = |x: f64| x.is_finite() && x > 0.0;
+    let positive = finite_positive;
     if !(load_kn.is_finite()
         && daf.is_finite()
         && positive(pin_diameter_mm)
@@ -954,5 +1130,98 @@ mod phase8_tests {
         // NaN uncertainty is taken as the worst case.
         let t = cog_uncertainty_envelope(1000.0, 2.0, f64::NAN, 90.0);
         assert!((t - 1000.0).abs() < 1e-9);
+    }
+
+    /// Regression (8A17): the 3+ point shares are statics, not
+    /// inverse-distance weights. Hand-derived: corners (0,0) (10,0) (0,8)
+    /// (10,8), CoG (7.5, 4): by symmetry 2a + 2b = 1 and 20 b = 7.5, so
+    /// b = 0.375, a = 0.125. A CoG near a corner pins the far corner to 0
+    /// (unconstrained value is negative): the other three are barycentric,
+    /// [0, 0.0625, 0.05, 0.8875].
+    #[test]
+    fn multi_point_shares_are_statics() {
+        let lifts = [
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(10.0, 0.0, 0.0),
+            Vector3::new(0.0, 8.0, 0.0),
+            Vector3::new(10.0, 8.0, 0.0),
+        ];
+        let sh = distribute_load_shares(100.0, Vector3::new(7.5, 4.0, 0.0), &lifts);
+        for (got, want) in sh.iter().zip([0.125, 0.375, 0.125, 0.375]) {
+            assert!((got - want).abs() < 1e-9, "{sh:?}");
+        }
+        let sh = distribute_load_shares(100.0, Vector3::new(9.5, 7.5, 0.0), &lifts);
+        for (got, want) in sh.iter().zip([0.0, 0.0625, 0.05, 0.8875]) {
+            assert!((got - want).abs() < 1e-9, "{sh:?}");
+        }
+        // Force and moment balance on an irregular pentagon.
+        let pts = [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (12.0, 6.0),
+            (5.0, 10.0),
+            (-2.0, 5.0),
+        ];
+        let lifts: Vec<Vector3> = pts.iter().map(|&(x, y)| Vector3::new(x, y, 0.0)).collect();
+        let cog = (6.0, 4.0);
+        let sh = distribute_load_shares(1.0, Vector3::new(cog.0, cog.1, 0.0), &lifts);
+        assert!(sh.iter().all(|&s| s >= 0.0));
+        assert!((sh.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+        let mx: f64 = sh.iter().zip(&pts).map(|(s, p)| s * (p.0 - cog.0)).sum();
+        let my: f64 = sh.iter().zip(&pts).map(|(s, p)| s * (p.1 - cog.1)).sum();
+        assert!(mx.abs() < 1e-9 && my.abs() < 1e-9, "{mx} {my}");
+    }
+
+    /// Regression (8A17): a 2-point CoG at the AABB corner of a diagonal
+    /// lift line is off the line and tips.
+    #[test]
+    fn two_point_tip_check_uses_the_segment() {
+        let lifts = [Vector3::new(0.0, 0.0, 0.0), Vector3::new(10.0, 10.0, 0.0)];
+        assert!(cog_within_lifts(Vector3::new(5.0, 5.0, 0.0), &lifts));
+        assert!(!cog_within_lifts(Vector3::new(10.0, 0.0, 0.0), &lifts));
+        assert!(!cog_within_lifts(Vector3::new(11.0, 11.0, 0.0), &lifts));
+    }
+
+    /// Regression (8A28): at lambda = 60 the Euler stress (576 MPa)
+    /// exceeds yield, so a 200 MPa strut stress is 0.563 of the 355 MPa
+    /// column capacity (bilinear curve), not the Euler-only 0.347.
+    #[test]
+    fn spreader_stocky_beam_uses_the_yield_cap() {
+        let beam = SpreaderBeam {
+            span_m: 4.8,
+            radius_of_gyration_m: 0.08,
+            area_m2: 0.01,
+            youngs_modulus_gpa: 210.0,
+            yield_mpa: 355.0,
+        };
+        // 4000 kN at 45 deg: compression = 4000 / (2 tan 45) = 2000 kN.
+        let c = spreader_beam_check(&beam, 4000.0, 45.0);
+        assert!((c.yield_utilization - 200.0 / 355.0).abs() < 1e-3);
+        assert!(
+            (c.buckling_utilization - 200.0 / 355.0).abs() < 1e-3,
+            "{}",
+            c.buckling_utilization
+        );
+        // Invalid input never reports safe.
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert!(!spreader_beam_check(&beam, bad, 45.0).safe);
+            assert!(!spreader_beam_check(&beam, 100.0, bad).safe);
+        }
+        let flat = SpreaderBeam {
+            span_m: f64::NAN,
+            ..beam
+        };
+        assert!(!spreader_beam_check(&flat, 100.0, 45.0).safe);
+    }
+
+    /// Regression (8B13): NaN / non-physical envelope inputs give NaN, not
+    /// a finite tension (`f64::max` swallowed the NaN into its 1e-6 floor).
+    #[test]
+    fn envelope_rejects_nan_inputs() {
+        assert!(cog_uncertainty_envelope(f64::NAN, 10.0, 0.5, 45.0).is_nan());
+        assert!(cog_uncertainty_envelope(1000.0, f64::NAN, 0.5, 45.0).is_nan());
+        assert!(cog_uncertainty_envelope(1000.0, 10.0, 0.5, f64::NAN).is_nan());
+        assert!(cog_uncertainty_envelope(1000.0, 0.0, 0.5, 45.0).is_nan());
+        assert!(cog_uncertainty_envelope(1000.0, 10.0, 0.5, 45.0).is_finite());
     }
 }

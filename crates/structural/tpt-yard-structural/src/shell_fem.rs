@@ -185,7 +185,7 @@ fn element_matrix(model: &ShellModel, idx: usize) -> Result<(Vec<[f64; 24]>, f64
     let p: Vec<V3> = el.nodes.iter().map(|&i| model.nodes[i]).collect();
     let (ex, ey) = (sub(p[1], p[0]), sub(p[3], p[0]));
     let (dx, dy) = (norm(ex), norm(ey));
-    if dx <= 0.0 || dy <= 0.0 {
+    if !crate::finite_positive(dx) || !crate::finite_positive(dy) {
         return Err(ShellError::NotRectangular(idx));
     }
     let scale = dx.max(dy);
@@ -601,7 +601,6 @@ mod tests {
         let reference = 0.3024;
         let coarse = scordelis_lo(4);
         let fine = scordelis_lo(8);
-        eprintln!("scordelis-lo 4x4 {coarse:.4}  8x8 {fine:.4}  ref {reference}");
         // Monotone convergence towards the reference.
         assert!(
             (fine - reference).abs() < (coarse - reference).abs(),

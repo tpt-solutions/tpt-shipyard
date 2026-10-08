@@ -71,7 +71,10 @@ pub mod plates;
 pub mod shell_fem;
 pub mod shells;
 
-pub use fem::{Element, FemError, NodalLoad, Node, Support, TrussModel, TrussSolution};
+pub use fem::{
+    check_member_buckling, BucklingCheck, Element, EndFixity, FemError, MemberSection, NodalLoad,
+    Node, Support, TrussModel, TrussSolution,
+};
 pub use frame::{
     FrameElement, FrameError, FrameLoad, FrameModel, FrameNode, FrameSolution, FrameSupport,
     MemberLoad,
@@ -140,7 +143,8 @@ impl PartialStructure {
 /// Loads applied during construction (spec §5, Domain 2).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ConstructionLoad {
-    /// Self weight of everything erected at the phase.
+    /// Self weight of everything erected at the phase. Element self weight
+    /// is applied **only** when this load is present in the load set.
     Gravity,
     /// Wind pressure on the exposed structure.
     Wind {
@@ -152,6 +156,25 @@ pub enum ConstructionLoad {
         exposed_area_m2: f64,
         /// Node that receives the resulting force.
         application_node: usize,
+    },
+    /// Wind with explicit aerodynamic factors: `F = q·Cd·Kz·A` with
+    /// `q = 0.613 v²` Pa. [`ConstructionLoad::Wind`] is this with
+    /// `drag_coefficient = 1.0` and `height_factor = 1.0`. The factors are
+    /// inputs, not defaults from a code table: take them from the governing
+    /// wind code for the site and structure shape.
+    WindDrag {
+        /// Mean wind speed, m/s.
+        speed_ms: f64,
+        /// Direction, degrees from +X (plan view).
+        direction_deg: f64,
+        /// Projected exposed area, m².
+        exposed_area_m2: f64,
+        /// Node that receives the resulting force.
+        application_node: usize,
+        /// Drag (shape) coefficient `Cd`, dimensionless, > 0.
+        drag_coefficient: f64,
+        /// Height/exposure factor `Kz`, dimensionless, > 0.
+        height_factor: f64,
     },
     /// A crane load: the hook load applied at a node with a dynamic factor.
     CraneLoad {
@@ -271,8 +294,11 @@ pub struct LaunchResult {
     pub case: LaunchCase,
     /// Maximum way/ground pressure, MPa.
     pub max_pressure_mpa: f64,
-    /// Longitudinal CoG margin along the ways, 0–1 (1 = centred).
-    pub tipping_margin: f64,
+    /// Longitudinal CoG margin along the ways, 0–1 (1 = centred). `None`
+    /// means the screening does not model tipping (it needs the CoG
+    /// position relative to the ways, which the screening input lacks):
+    /// run the `tpt-yard-launch` simulation, do not read it as a pass.
+    pub tipping_margin: Option<f64>,
     /// True if pressures and stability are within screening limits.
     pub within_limits: bool,
     /// Findings.
@@ -291,6 +317,9 @@ pub enum StructuralError {
     /// The load case has no screening model here — run the detailed
     /// `tpt-yard-launch` analysis for it.
     NotScreenable,
+    /// An input value is NaN, infinite or outside its physical range (for
+    /// example a non-positive allowable stress).
+    InvalidInput(&'static str),
 }
 
 impl fmt::Display for StructuralError {
@@ -301,6 +330,7 @@ impl fmt::Display for StructuralError {
                 f.write_str("at least two lift points are required")
             }
             StructuralError::OutOfRange => f.write_str("index out of range"),
+            StructuralError::InvalidInput(what) => write!(f, "invalid input: {what}"),
             StructuralError::NotScreenable => {
                 f.write_str("not screenable here: use the detailed tpt-yard-launch analysis")
             }
@@ -325,6 +355,23 @@ pub struct ConstructionStructuralSolver {
     pub allowable_stress_mpa: f64,
     /// Allowable way/ground pressure for launch screening, MPa.
     pub allowable_ground_pressure_mpa: f64,
+    /// Optional compression-member buckling data. When `None`, the phase
+    /// check is stress-only and says so in the notes.
+    pub buckling: Option<BucklingSpec>,
+}
+
+/// Section data for the compression-member buckling check of
+/// [`ConstructionStructuralSolver::analyze_at_phase`] (the truss model
+/// carries area only, so the radius of gyration must be supplied).
+#[derive(Debug, Clone, PartialEq)]
+pub struct BucklingSpec {
+    /// Yield strength used for the stocky-member cap, MPa.
+    pub yield_mpa: f64,
+    /// Radius of gyration per element, m, indexed like
+    /// [`PartialStructure::elements`].
+    pub radii_of_gyration_m: Vec<f64>,
+    /// End fixity applied to every member (pinned-pinned for a truss).
+    pub end_fixity: EndFixity,
 }
 
 impl ConstructionStructuralSolver {
@@ -334,7 +381,14 @@ impl ConstructionStructuralSolver {
             structure,
             allowable_stress_mpa,
             allowable_ground_pressure_mpa: 0.5,
+            buckling: None,
         }
+    }
+
+    /// Enables the compression-member buckling check.
+    pub fn with_buckling(mut self, spec: BucklingSpec) -> Self {
+        self.buckling = Some(spec);
+        self
     }
 
     /// Analyzes the structure as it stands at the end of `phase`, under the
@@ -349,8 +403,55 @@ impl ConstructionStructuralSolver {
         phase: PhaseId,
         loads: &[ConstructionLoad],
     ) -> Result<StructuralResult, StructuralError> {
+        if !finite_positive(self.allowable_stress_mpa) {
+            return Err(StructuralError::InvalidInput(
+                "allowable stress must be finite and positive",
+            ));
+        }
+        for load in loads {
+            let values: &[f64] = match load {
+                ConstructionLoad::Gravity => &[],
+                ConstructionLoad::Wind {
+                    speed_ms,
+                    direction_deg,
+                    exposed_area_m2,
+                    ..
+                } => &[*speed_ms, *direction_deg, *exposed_area_m2],
+                ConstructionLoad::WindDrag {
+                    speed_ms,
+                    direction_deg,
+                    exposed_area_m2,
+                    ..
+                } => &[*speed_ms, *direction_deg, *exposed_area_m2],
+                ConstructionLoad::CraneLoad {
+                    capacity_kn,
+                    dynamic_factor,
+                    ..
+                } => &[*capacity_kn, *dynamic_factor],
+                ConstructionLoad::Hydrostatic {
+                    pressure_kpa,
+                    area_m2,
+                    ..
+                } => &[*pressure_kpa, *area_m2],
+                ConstructionLoad::WaveSlamming { force_kn, .. }
+                | ConstructionLoad::Docking { force_kn, .. } => &[*force_kn],
+                ConstructionLoad::RoboticArm { force_n, .. } => &[*force_n],
+                ConstructionLoad::WeldingThermal { heat_input_kj_mm } => &[*heat_input_kj_mm],
+            };
+            if values.iter().any(|v| !v.is_finite()) {
+                return Err(StructuralError::InvalidInput("load values must be finite"));
+            }
+        }
         let mut model = self.structure.model_at_phase(phase)?;
         let mut notes = Vec::new();
+
+        // Self weight is a load case like any other: without a Gravity
+        // load in the set, the elements carry no weight.
+        if !loads.iter().any(|l| matches!(l, ConstructionLoad::Gravity)) {
+            for e in &mut model.elements {
+                e.density_kg_m3 = 0.0;
+            }
+        }
 
         for load in loads {
             match *load {
@@ -361,21 +462,32 @@ impl ConstructionStructuralSolver {
                     exposed_area_m2,
                     application_node,
                 } => {
-                    // Quasi-static drag: p = 0.613 v² (Pa) on the projected
-                    // area, applied along the wind direction.
-                    let p = 0.613 * speed_ms * speed_ms; // Pa
-                    let f = p * exposed_area_m2;
-                    let rad = direction_deg.to_radians();
-                    if application_node >= self.structure.nodes.len() {
-                        return Err(StructuralError::OutOfRange);
+                    self.apply_wind(
+                        &mut model,
+                        &mut notes,
+                        (speed_ms, direction_deg, exposed_area_m2, application_node),
+                        (1.0, 1.0),
+                    )?;
+                }
+                ConstructionLoad::WindDrag {
+                    speed_ms,
+                    direction_deg,
+                    exposed_area_m2,
+                    application_node,
+                    drag_coefficient,
+                    height_factor,
+                } => {
+                    if !finite_positive(drag_coefficient) || !finite_positive(height_factor) {
+                        return Err(StructuralError::InvalidInput(
+                            "wind drag coefficient and height factor must be finite and positive",
+                        ));
                     }
-                    model.loads.push(NodalLoad {
-                        node: application_node,
-                        force: Vector3::new(f * rad.cos(), f * rad.sin(), 0.0),
-                    });
-                    notes.push(format!(
-                        "wind {speed_ms} m/s → {f:.0} N applied at node {application_node}"
-                    ));
+                    self.apply_wind(
+                        &mut model,
+                        &mut notes,
+                        (speed_ms, direction_deg, exposed_area_m2, application_node),
+                        (drag_coefficient, height_factor),
+                    )?;
                 }
                 ConstructionLoad::CraneLoad {
                     capacity_kn,
@@ -444,11 +556,78 @@ impl ConstructionStructuralSolver {
             .zip(&model.elements)
             .map(|(n, e)| (n.abs() / e.area_m2) / 1e6) // MPa
             .fold(0.0f64, f64::max);
-        let utilization = max_stress / self.allowable_stress_mpa;
+        let mut utilization = max_stress / self.allowable_stress_mpa;
+        let mut passed = utilization < 1.0;
         if utilization >= 1.0 {
             notes.push(format!(
                 "utilization {utilization:.2} exceeds 1.0 at this phase"
             ));
+        }
+
+        // Compression members can buckle long before the axial stress
+        // reaches the allowable.
+        let any_compression = solution.axial_forces.iter().any(|&n| n < 0.0);
+        match &self.buckling {
+            None => {
+                if any_compression {
+                    notes.push(
+                        "compression members present but no buckling data supplied: stress-only check (set `buckling`)"
+                            .into(),
+                    );
+                }
+            }
+            Some(spec) => {
+                if !finite_positive(spec.yield_mpa) {
+                    return Err(StructuralError::InvalidInput(
+                        "buckling yield strength must be finite and positive",
+                    ));
+                }
+                let active: Vec<usize> = self
+                    .structure
+                    .elements
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, e)| e.erected_at <= phase)
+                    .map(|(i, _)| i)
+                    .collect();
+                for (k, &orig) in active.iter().enumerate() {
+                    let force = solution.axial_forces[k];
+                    if force >= 0.0 {
+                        continue; // tension: no buckling
+                    }
+                    let el = &self.structure.elements[orig];
+                    let r = spec.radii_of_gyration_m.get(orig).copied().ok_or(
+                        StructuralError::InvalidInput("missing radius of gyration for a member"),
+                    )?;
+                    if !finite_positive(r) {
+                        return Err(StructuralError::InvalidInput(
+                            "radius of gyration must be finite and positive",
+                        ));
+                    }
+                    let mut material = tpt_yard_core::Material::ah36();
+                    material.youngs_modulus_gpa = el.youngs_modulus_gpa;
+                    material.yield_mpa = spec.yield_mpa;
+                    let length = self.structure.nodes[el.nodes[0]]
+                        .distance(self.structure.nodes[el.nodes[1]]);
+                    let check = check_member_buckling(
+                        &MemberSection {
+                            area_m2: el.area_m2,
+                            radius_of_gyration_m: r,
+                        },
+                        &material,
+                        length,
+                        spec.end_fixity,
+                        -force,
+                    );
+                    utilization = utilization.max(check.utilization);
+                    if !check.passed {
+                        passed = false;
+                        for n in check.notes {
+                            notes.push(format!("member {orig}: {n}"));
+                        }
+                    }
+                }
+            }
         }
         Ok(StructuralResult {
             phase,
@@ -456,24 +635,43 @@ impl ConstructionStructuralSolver {
             max_displacement_mm: solution.max_displacement_m * 1000.0,
             max_axial_stress_mpa: max_stress,
             max_utilization: utilization,
-            passed: utilization < 1.0,
+            passed,
             notes,
         })
     }
 
-    /// Crane pick statics for a block.
-    ///
-    /// The hook sits directly above the **CoG projection** (a statically
-    /// correct pick); legs run from each lift point up to the hook at
-    /// `hook_height_above_lifts_m`. Load shares follow the exact lever rule
-    /// for 2 points (scalar projection of the CoG onto the lift line) and an
-    /// inverse-distance weighted statics approximation above that; leg
-    /// tension = share / sin(angle from horizontal).
-    ///
-    /// Checks (any failure makes `safe = false`): CoG projection inside the
-    /// lift-point **convex hull** (tip), leg utilization, crane utilization
-    /// (hook load + 5 % rigging against `crane_capacity_kn`), and the 30°
-    /// minimum sling-angle practice guideline.
+    /// Quasi-static wind drag `F = 0.613 v² · Cd · Kz · A` along the wind
+    /// direction at one node.
+    fn apply_wind(
+        &self,
+        model: &mut TrussModel,
+        notes: &mut Vec<String>,
+        (speed_ms, direction_deg, exposed_area_m2, node): (f64, f64, f64, usize),
+        (cd, kz): (f64, f64),
+    ) -> Result<(), StructuralError> {
+        if node >= self.structure.nodes.len() {
+            return Err(StructuralError::OutOfRange);
+        }
+        if !speed_ms.is_finite() || !direction_deg.is_finite() || !exposed_area_m2.is_finite() {
+            return Err(StructuralError::InvalidInput(
+                "wind speed, direction and area must be finite",
+            ));
+        }
+        let p = 0.613 * speed_ms * speed_ms; // Pa
+        let f = p * cd * kz * exposed_area_m2;
+        let rad = direction_deg.to_radians();
+        model.loads.push(NodalLoad {
+            node,
+            force: Vector3::new(f * rad.cos(), f * rad.sin(), 0.0),
+        });
+        notes.push(format!(
+            "wind {speed_ms} m/s (Cd {cd}, Kz {kz}) → {f:.0} N applied at node {node}"
+        ));
+        Ok(())
+    }
+
+    /// Crane pick statics for a block (static: dynamic amplification factor
+    /// 1.0). See [`ConstructionStructuralSolver::lifting_analysis_with`].
     ///
     /// # Errors
     ///
@@ -487,21 +685,62 @@ impl ConstructionStructuralSolver {
         lift_points: &[Vector3],
         hook_height_above_lifts_m: f64,
     ) -> Result<LiftingResult, StructuralError> {
+        self.lifting_analysis_with(
+            body,
+            sling_capacity_kn,
+            crane_capacity_kn,
+            lift_points,
+            hook_height_above_lifts_m,
+            1.0,
+        )
+    }
+
+    /// Crane pick statics for a block with a dynamic amplification factor.
+    ///
+    /// The hook sits directly above the **CoG projection** (a statically
+    /// correct pick); legs run from each lift point up to the hook at
+    /// `hook_height_above_lifts_m`. The pick weight is `m·g·daf`; `daf` is a
+    /// caller input (1.0 static; take the value from the governing lifting
+    /// practice for the crane, sea state and rigging, it is not defaulted
+    /// from a table here). Load shares come from [`sling_load_shares`]:
+    /// the exact lever rule for 2 points and, for 3 or more, the
+    /// non-negative minimum-norm distribution that satisfies force and
+    /// moment equilibrium about the CoG. Leg tension = share / sin(angle
+    /// from horizontal).
+    ///
+    /// Checks (any failure makes `safe = false`): CoG projection inside the
+    /// lift-point **convex hull** (tip; for two points the CoG must lie on
+    /// the segment, not merely in its bounding box), leg utilization, crane
+    /// utilization (hook load + 5 % rigging against `crane_capacity_kn`),
+    /// and the 30° minimum sling-angle practice guideline.
+    ///
+    /// # Errors
+    ///
+    /// [`StructuralError::TooFewLiftPoints`] under two points;
+    /// [`StructuralError::OutOfRange`] on bad `body`/point input or a `daf`
+    /// that is NaN, infinite or below 1.0.
+    pub fn lifting_analysis_with(
+        &self,
+        body: &LiftableBody,
+        sling_capacity_kn: f64,
+        crane_capacity_kn: f64,
+        lift_points: &[Vector3],
+        hook_height_above_lifts_m: f64,
+        daf: f64,
+    ) -> Result<LiftingResult, StructuralError> {
         if lift_points.len() < 2 {
             return Err(StructuralError::TooFewLiftPoints);
         }
-        if body.mass_properties.mass_kg <= 0.0
-            || !body.mass_properties.mass_kg.is_finite()
-            || sling_capacity_kn <= 0.0
-            || !sling_capacity_kn.is_finite()
-            || crane_capacity_kn <= 0.0
-            || !crane_capacity_kn.is_finite()
-            || hook_height_above_lifts_m <= 0.0
-            || !hook_height_above_lifts_m.is_finite()
+        if !finite_positive(body.mass_properties.mass_kg)
+            || !finite_positive(sling_capacity_kn)
+            || !finite_positive(crane_capacity_kn)
+            || !finite_positive(hook_height_above_lifts_m)
+            || !daf.is_finite()
+            || daf < 1.0
         {
             return Err(StructuralError::OutOfRange);
         }
-        let weight_n = body.mass_properties.mass_kg * 9.81;
+        let weight_n = body.mass_properties.mass_kg * 9.81 * daf;
         let cog = body.mass_properties.cog;
         let n = lift_points.len();
 
@@ -519,32 +758,11 @@ impl ConstructionStructuralSolver {
                 "CoG projects outside the lift points: the block would tip on the pick".to_string(),
             );
         }
-
-        // Load shares: exact lever rule for 2 points, inverse-distance
-        // weighting beyond (documented approximation; statically
-        // indeterminate without sling stiffnesses).
-        let mut shares = vec![1.0 / n as f64; n];
-        if n == 2 {
-            let u = lift_points[1] - lift_points[0];
-            let span_sq = u.dot(u);
-            if span_sq > 1e-9 {
-                let t = ((cog - lift_points[0]).dot(u) / span_sq).clamp(0.0, 1.0);
-                shares[0] = 1.0 - t;
-                shares[1] = t;
-            }
-        } else {
-            let weights: Vec<f64> = lift_points
-                .iter()
-                .map(|p| {
-                    let d = ((p.x - cog.x) * (p.x - cog.x) + (p.y - cog.y) * (p.y - cog.y))
-                        .sqrt()
-                        .max(1e-3);
-                    1.0 / d
-                })
-                .collect();
-            let total: f64 = weights.iter().sum();
-            shares = weights.iter().map(|w| w / total).collect();
+        if daf > 1.0 {
+            notes.push(format!("dynamic amplification factor {daf} applied"));
         }
+
+        let shares = sling_load_shares(cog, lift_points);
 
         let mut sling_loads_kn = Vec::with_capacity(n);
         let mut angles = Vec::with_capacity(n);
@@ -616,10 +834,10 @@ impl ConstructionStructuralSolver {
                 way_length_m,
                 way_width_m,
             } => {
-                if way_length_m <= 0.0
-                    || !way_length_m.is_finite()
-                    || way_width_m <= 0.0
-                    || !way_width_m.is_finite()
+                if !finite_positive(way_length_m)
+                    || !finite_positive(way_width_m)
+                    || !finite_positive(weight.mass_kg)
+                    || !slope_deg.is_finite()
                 {
                     return Err(StructuralError::OutOfRange);
                 }
@@ -641,7 +859,7 @@ impl ConstructionStructuralSolver {
                 Ok(LaunchResult {
                     case,
                     max_pressure_mpa: pressure_mpa,
-                    tipping_margin: 1.0, // CoG centred assumption at rest
+                    tipping_margin: None, // not screened here
                     within_limits: within,
                     notes,
                 })
@@ -653,10 +871,197 @@ impl ConstructionStructuralSolver {
     }
 }
 
+/// True when the XY point lies on the segment `a`-`b` (within a tolerance
+/// of 1e-6 of the span, plus 1e-9 m).
+fn cog_near_segment(cog: Vector3, a: (f64, f64), b: (f64, f64)) -> bool {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len_sq = dx * dx + dy * dy;
+    let t = if len_sq > 0.0 {
+        (((cog.x - a.0) * dx + (cog.y - a.1) * dy) / len_sq).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let dist = (cog.x - (a.0 + t * dx)).hypot(cog.y - (a.1 + t * dy));
+    dist <= 1e-9 + 1e-6 * len_sq.sqrt()
+}
+
+/// Sling load shares (fractions of the pick weight, summing to 1) for a
+/// hook over the CoG projection.
+///
+/// - 1 point: the whole load.
+/// - 2 points: the exact lever rule (scalar projection of the CoG onto the
+///   lift line, clamped to the segment).
+/// - 3 or more: statically indeterminate (any non-negative shares that
+///   balance force and moment are admissible), so the **non-negative
+///   minimum-norm** solution of
+///   `Σ sᵢ = 1`, `Σ sᵢ (pᵢ − cog) = 0` (planar), `sᵢ ≥ 0`
+///   is taken: the smoothest distribution, which minimises `Σ sᵢ²` and
+///   hence the peak share for a given pick. It is found exactly by
+///   enumerating supports (n ≤ 12) and keeping the feasible equality
+///   solution of least norm. When the CoG lies outside the lift hull no
+///   non-negative equilibrium exists (the pick tips and fails the tip
+///   check); the shares then fall back to the clamped, renormalised
+///   unconstrained minimum-norm solution, for reporting only.
+pub fn sling_load_shares(cog: Vector3, lift_points: &[Vector3]) -> Vec<f64> {
+    let pts: Vec<(f64, f64)> = lift_points.iter().map(|p| (p.x, p.y)).collect();
+    statics_shares(&pts, (cog.x, cog.y))
+}
+
+#[allow(clippy::needless_range_loop)] // 3x3 Gauss-Jordan reads clearer indexed
+fn statics_shares(pts: &[(f64, f64)], cog: (f64, f64)) -> Vec<f64> {
+    let n = pts.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![1.0];
+    }
+    if n == 2 {
+        let (dx, dy) = (pts[1].0 - pts[0].0, pts[1].1 - pts[0].1);
+        let len_sq = dx * dx + dy * dy;
+        if len_sq <= 1e-9 {
+            return vec![0.5, 0.5];
+        }
+        let t = (((cog.0 - pts[0].0) * dx + (cog.1 - pts[0].1) * dy) / len_sq).clamp(0.0, 1.0);
+        return vec![1.0 - t, t];
+    }
+    let scale = pts
+        .iter()
+        .map(|p| (p.0 - cog.0).hypot(p.1 - cog.1))
+        .fold(0.0_f64, f64::max);
+    if !scale.is_finite() || scale < 1e-12 {
+        return vec![1.0 / n as f64; n];
+    }
+    // Rows a_i = [1, dx/scale, dy/scale]; equilibrium is A s = [1, 0, 0].
+    let a: Vec<[f64; 3]> = pts
+        .iter()
+        .map(|p| [1.0, (p.0 - cog.0) / scale, (p.1 - cog.1) / scale])
+        .collect();
+    let b = [1.0, 0.0, 0.0];
+
+    // Minimum-norm solution on a support: s = A_S^T lambda, G lambda = b,
+    // G = A_S A_S^T (3x3, possibly rank deficient but consistent).
+    let solve_support = |mask: u32| -> Option<Vec<f64>> {
+        let mut g = [[0.0_f64; 4]; 3];
+        for (i, ai) in a.iter().enumerate() {
+            if mask >> i & 1 == 1 {
+                for r in 0..3 {
+                    for c in 0..3 {
+                        g[r][c] += ai[r] * ai[c];
+                    }
+                }
+            }
+        }
+        for r in 0..3 {
+            g[r][3] = b[r];
+        }
+        let tol = 1e-10 * (g[0][0] + g[1][1] + g[2][2]).max(1e-300);
+        let mut lambda = [0.0_f64; 3];
+        let mut pivot_col = [usize::MAX; 3];
+        let mut row = 0;
+        for col in 0..3 {
+            if row == 3 {
+                break;
+            }
+            let (mut best, mut best_v) = (row, g[row][col].abs());
+            for r in row + 1..3 {
+                if g[r][col].abs() > best_v {
+                    best = r;
+                    best_v = g[r][col].abs();
+                }
+            }
+            if best_v <= tol {
+                continue;
+            }
+            g.swap(row, best);
+            for r in 0..3 {
+                if r != row {
+                    let f = g[r][col] / g[row][col];
+                    for c in col..4 {
+                        g[r][c] -= f * g[row][c];
+                    }
+                }
+            }
+            pivot_col[row] = col;
+            row += 1;
+        }
+        // Rows without a pivot must be consistent (0 = 0).
+        for r in row..3 {
+            if g[r][3].abs() > 1e-9 {
+                return None;
+            }
+        }
+        for r in 0..row {
+            let col = pivot_col[r];
+            lambda[col] = g[r][3] / g[r][col];
+        }
+        let s: Vec<f64> = a
+            .iter()
+            .enumerate()
+            .map(|(i, ai)| {
+                if mask >> i & 1 == 1 {
+                    ai[0] * lambda[0] + ai[1] * lambda[1] + ai[2] * lambda[2]
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        // Verify equilibrium (guards a numerically bad pivot).
+        let resid = (0..3)
+            .map(|r| {
+                let v: f64 = s.iter().zip(&a).map(|(si, ai)| si * ai[r]).sum();
+                (v - b[r]).abs()
+            })
+            .fold(0.0_f64, f64::max);
+        (resid < 1e-9).then_some(s)
+    };
+
+    if n <= 12 {
+        let mut best: Option<(f64, Vec<f64>)> = None;
+        for mask in 1u32..(1u32 << n) {
+            if let Some(s) = solve_support(mask) {
+                if s.iter().all(|&v| v >= -1e-12) {
+                    let norm: f64 = s.iter().map(|v| v * v).sum();
+                    if best.as_ref().is_none_or(|(bn, _)| norm < *bn - 1e-15) {
+                        best = Some((norm, s));
+                    }
+                }
+            }
+        }
+        if let Some((_, s)) = best {
+            return s.into_iter().map(|v| v.max(0.0)).collect();
+        }
+    }
+    // No non-negative equilibrium (CoG outside the lift hull, or too many
+    // points to enumerate): clamped, renormalised minimum-norm shares.
+    let all = (1u32 << n.min(31)) - 1;
+    let raw = if n <= 31 { solve_support(all) } else { None };
+    match raw {
+        Some(s) => {
+            let c: Vec<f64> = s.iter().map(|v| v.max(0.0)).collect();
+            let t: f64 = c.iter().sum();
+            if t > 0.0 {
+                c.iter().map(|v| v / t).collect()
+            } else {
+                vec![1.0 / n as f64; n]
+            }
+        }
+        None => vec![1.0 / n as f64; n],
+    }
+}
+
+/// True when `x` is finite and strictly positive (rejects NaN, which every
+/// `x <= 0.0` guard lets through).
+pub(crate) fn finite_positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
 /// True when the CoG's XY projection lies inside the convex hull of the
 /// lift points (the pick-tipping test). Andrew's monotone chain hull, then
-/// a ray-crossing point test; a degenerate (collinear) point set falls back
-/// to the bounding box, which is exact for a line segment.
+/// a ray-crossing point test; a degenerate (one or two distinct, or all
+/// collinear) point set tests the distance from the CoG to the segment
+/// between the extreme points (NOT the bounding box, which passes a
+/// diagonal pick whose CoG is off the line).
 fn cog_in_convex_hull(cog: Vector3, points: &[Vector3]) -> bool {
     if points.is_empty() {
         return false;
@@ -666,15 +1071,7 @@ fn cog_in_convex_hull(cog: Vector3, points: &[Vector3]) -> bool {
     pts.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
     pts.dedup();
     if pts.len() < 3 {
-        // Collinear or duplicated lifts: the tip region is the segment's
-        // bounding box.
-        let (min_x, max_x) = pts
-            .iter()
-            .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.0), b.max(p.0)));
-        let (min_y, max_y) = pts
-            .iter()
-            .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.1), b.max(p.1)));
-        return cog.x >= min_x && cog.x <= max_x && cog.y >= min_y && cog.y <= max_y;
+        return cog_near_segment(cog, pts[0], pts[pts.len() - 1]);
     }
     let cross = |o: (f64, f64), a: (f64, f64), b: (f64, f64)| {
         (a.0 - o.0) * (b.1 - o.1) - (a.1 - o.1) * (b.0 - o.0)
@@ -697,7 +1094,8 @@ fn cog_in_convex_hull(cog: Vector3, points: &[Vector3]) -> bool {
     upper.pop();
     let hull: Vec<(f64, f64)> = lower.into_iter().chain(upper).collect();
     if hull.len() < 3 {
-        return false;
+        // All lifts collinear: the tip region is the extreme-points segment.
+        return cog_near_segment(cog, pts[0], pts[pts.len() - 1]);
     }
     // Ray-crossing point-in-polygon (the guard condition guarantees
     // yi != yj, so the division is safe).
@@ -1085,12 +1483,12 @@ mod tests {
                     speed_ms: 20.0,
                     direction_deg: 0.0,
                     exposed_area_m2: 10.0,
-                    application_node: 0,
+                    application_node: 2,
                 }],
             )
             .unwrap();
         assert!(r.max_axial_stress_mpa > 0.0);
-        assert_eq!(r.notes.len(), 1); // wind note
+        assert_eq!(r.notes.iter().filter(|n| n.contains("wind")).count(), 1);
     }
 
     /// Verification: lifting a symmetric block loads both slings equally;
@@ -1306,6 +1704,436 @@ mod tests {
             solver.analyze_at_phase(PhaseId(0), &[ConstructionLoad::Gravity]),
             Err(StructuralError::Fem(FemError::NoActiveElements))
         ));
+    }
+}
+
+#[cfg(test)]
+mod review_8a17_tests {
+    use super::*;
+
+    fn gallows() -> PartialStructure {
+        PartialStructure {
+            nodes: vec![
+                Vector3::new(0.0, 0.0, 4.0),
+                Vector3::new(0.0, 0.0, 0.0),
+                Vector3::new(3.0, 0.0, 4.0),
+            ],
+            elements: vec![
+                PartialElement {
+                    nodes: [1, 0],
+                    area_m2: 0.01,
+                    youngs_modulus_gpa: 210.0,
+                    density_kg_m3: 7850.0,
+                    erected_at: PhaseId(1),
+                },
+                PartialElement {
+                    nodes: [0, 2],
+                    area_m2: 0.005,
+                    youngs_modulus_gpa: 210.0,
+                    density_kg_m3: 7850.0,
+                    erected_at: PhaseId(1),
+                },
+                PartialElement {
+                    nodes: [1, 2],
+                    area_m2: 0.004,
+                    youngs_modulus_gpa: 210.0,
+                    density_kg_m3: 7850.0,
+                    erected_at: PhaseId(2),
+                },
+            ],
+            supports: vec![
+                Support::pinned(1),
+                Support {
+                    node: 0,
+                    fix_x: true,
+                    fix_y: true,
+                    fix_z: false,
+                },
+                Support {
+                    node: 2,
+                    fix_x: false,
+                    fix_y: true,
+                    fix_z: false,
+                },
+            ],
+        }
+    }
+
+    fn bar(radius: f64) -> ConstructionStructuralSolver {
+        let s = PartialStructure {
+            nodes: vec![Vector3::ZERO, Vector3::new(4.0, 0.0, 0.0)],
+            elements: vec![PartialElement {
+                nodes: [0, 1],
+                area_m2: 0.001,
+                youngs_modulus_gpa: 210.0,
+                density_kg_m3: 0.0,
+                erected_at: PhaseId(1),
+            }],
+            supports: vec![
+                Support::pinned(0),
+                Support {
+                    node: 1,
+                    fix_x: false,
+                    fix_y: true,
+                    fix_z: true,
+                },
+            ],
+        };
+        ConstructionStructuralSolver::new(s, 355.0).with_buckling(BucklingSpec {
+            yield_mpa: 355.0,
+            radii_of_gyration_m: vec![radius],
+            end_fixity: EndFixity::PinnedPinned,
+        })
+    }
+
+    fn body(mass_kg: f64, x: f64, y: f64) -> LiftableBody {
+        LiftableBody {
+            mass_properties: MassProperties {
+                mass_kg,
+                cog: Vector3::new(x, y, 0.0),
+            },
+        }
+    }
+
+    /// Regression: `Gravity` used to be a no-op (self weight applied
+    /// whenever density > 0).
+    #[test]
+    fn gravity_load_controls_self_weight() {
+        let solver = ConstructionStructuralSolver::new(gallows(), 355.0);
+        let none = solver.analyze_at_phase(PhaseId(2), &[]).unwrap();
+        assert_eq!(none.max_axial_stress_mpa, 0.0, "no loads, no stress");
+        let grav = solver
+            .analyze_at_phase(PhaseId(2), &[ConstructionLoad::Gravity])
+            .unwrap();
+        assert!(grav.max_axial_stress_mpa > 0.0);
+
+        // A pick without Gravity is the pure pick; with Gravity it is more.
+        let pick = ConstructionLoad::CraneLoad {
+            capacity_kn: 100.0,
+            dynamic_factor: 1.0,
+            node: 2,
+        };
+        let a = solver.analyze_at_phase(PhaseId(2), &[pick]).unwrap();
+        let b = solver
+            .analyze_at_phase(PhaseId(2), &[ConstructionLoad::Gravity, pick])
+            .unwrap();
+        assert!((a.max_axial_stress_mpa - b.max_axial_stress_mpa).abs() > 1e-6);
+    }
+
+    #[test]
+    fn non_positive_or_nan_allowable_is_rejected() {
+        for bad in [0.0, -355.0, f64::NAN, f64::INFINITY] {
+            let solver = ConstructionStructuralSolver::new(gallows(), bad);
+            assert!(
+                matches!(
+                    solver.analyze_at_phase(PhaseId(2), &[ConstructionLoad::Gravity]),
+                    Err(StructuralError::InvalidInput(_))
+                ),
+                "allowable {bad} must be rejected"
+            );
+        }
+    }
+
+    /// Regression: the 2-point tip check used the AABB, so a diagonal pick
+    /// with the CoG at the empty corner passed.
+    #[test]
+    fn two_point_tip_check_uses_the_segment() {
+        let solver = ConstructionStructuralSolver::new(PartialStructure::default(), 355.0);
+        let lifts = [Vector3::new(0.0, 0.0, 0.0), Vector3::new(10.0, 10.0, 0.0)];
+        let off = solver
+            .lifting_analysis(&body(10_000.0, 10.0, 0.0), 1000.0, 2000.0, &lifts, 8.0)
+            .unwrap();
+        assert!(!off.safe, "CoG at the AABB corner is off the lift line");
+        assert!(off.notes.iter().any(|n| n.contains("tip")));
+        let on = solver
+            .lifting_analysis(&body(10_000.0, 5.0, 5.0), 1000.0, 2000.0, &lifts, 8.0)
+            .unwrap();
+        assert!(
+            !on.notes.iter().any(|n| n.contains("tip")),
+            "{:?}",
+            on.notes
+        );
+        // Collinear 3-point set: on the line passes, off the line tips.
+        let line = [
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(5.0, 0.0, 0.0),
+            Vector3::new(10.0, 0.0, 0.0),
+        ];
+        let ok = solver
+            .lifting_analysis(&body(10_000.0, 4.0, 0.0), 1000.0, 2000.0, &line, 8.0)
+            .unwrap();
+        assert!(
+            !ok.notes.iter().any(|n| n.contains("tip")),
+            "{:?}",
+            ok.notes
+        );
+        let bad = solver
+            .lifting_analysis(&body(10_000.0, 4.0, 1.0), 1000.0, 2000.0, &line, 8.0)
+            .unwrap();
+        assert!(bad.notes.iter().any(|n| n.contains("tip")));
+    }
+
+    /// Hand-derived: rectangle corners (0,0) (10,0) (0,8) (10,8), CoG
+    /// (7.5, 4). By symmetry s(0,*) = a, s(10,*) = b, 2a+2b = 1 and the
+    /// x moment gives 20 b = 7.5 -> b = 0.375, a = 0.125. The old
+    /// inverse-distance weights were not statics.
+    #[test]
+    fn four_point_shares_satisfy_statics() {
+        let lifts = [
+            Vector3::new(0.0, 0.0, 0.0),
+            Vector3::new(10.0, 0.0, 0.0),
+            Vector3::new(0.0, 8.0, 0.0),
+            Vector3::new(10.0, 8.0, 0.0),
+        ];
+        let sh = sling_load_shares(Vector3::new(7.5, 4.0, 0.0), &lifts);
+        for (got, want) in sh.iter().zip([0.125, 0.375, 0.125, 0.375]) {
+            assert!((got - want).abs() < 1e-9, "{sh:?}");
+        }
+        // Corner CoG (9.5, 7.5): the unconstrained solution is negative at
+        // (0,0); non-negativity pins it to 0 and the remaining three
+        // points are the barycentric weights [0, 0.0625, 0.05, 0.8875].
+        let sh = sling_load_shares(Vector3::new(9.5, 7.5, 0.0), &lifts);
+        for (got, want) in sh.iter().zip([0.0, 0.0625, 0.05, 0.8875]) {
+            assert!((got - want).abs() < 1e-9, "{sh:?}");
+        }
+    }
+
+    #[test]
+    fn many_point_shares_balance_force_and_moment() {
+        let pts = [
+            (0.0, 0.0),
+            (10.0, 0.0),
+            (12.0, 6.0),
+            (5.0, 10.0),
+            (-2.0, 5.0),
+        ];
+        let lifts: Vec<Vector3> = pts.iter().map(|&(x, y)| Vector3::new(x, y, 0.0)).collect();
+        for cog in [(5.0, 4.5), (1.0, 4.0), (9.0, 5.0), (5.0, 8.0)] {
+            let sh = sling_load_shares(Vector3::new(cog.0, cog.1, 0.0), &lifts);
+            assert!(sh.iter().all(|&s| s >= 0.0), "{sh:?}");
+            assert!((sh.iter().sum::<f64>() - 1.0).abs() < 1e-9);
+            let mx: f64 = sh.iter().zip(&pts).map(|(s, p)| s * (p.0 - cog.0)).sum();
+            let my: f64 = sh.iter().zip(&pts).map(|(s, p)| s * (p.1 - cog.1)).sum();
+            assert!(mx.abs() < 1e-9 && my.abs() < 1e-9, "cog {cog:?}: {mx} {my}");
+        }
+    }
+
+    /// DAF scales the pick weight; the plain method is DAF 1.0. Hand:
+    /// 100 t x 9.81 x 1.25 x 1.05 / 1000 / 2000 kN = 0.64378.
+    #[test]
+    fn dynamic_amplification_factor_scales_the_pick() {
+        let solver = ConstructionStructuralSolver::new(PartialStructure::default(), 355.0);
+        let lifts = [Vector3::new(0.0, 0.0, 0.0), Vector3::new(10.0, 0.0, 0.0)];
+        let b = body(100_000.0, 5.0, 0.0);
+        let stat = solver
+            .lifting_analysis(&b, 1000.0, 2000.0, &lifts, 4.0)
+            .unwrap();
+        let same = solver
+            .lifting_analysis_with(&b, 1000.0, 2000.0, &lifts, 4.0, 1.0)
+            .unwrap();
+        assert_eq!(stat, same);
+        let dyn_ = solver
+            .lifting_analysis_with(&b, 1000.0, 2000.0, &lifts, 4.0, 1.25)
+            .unwrap();
+        assert!((dyn_.sling_loads_kn[0] / stat.sling_loads_kn[0] - 1.25).abs() < 1e-9);
+        assert!((dyn_.crane_utilization - 0.643_781_25).abs() < 1e-6);
+        for bad in [0.9, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                solver.lifting_analysis_with(&b, 1000.0, 2000.0, &lifts, 4.0, bad),
+                Err(StructuralError::OutOfRange)
+            );
+        }
+        // NaN physical inputs are rejected too (a `<= 0.0` guard passes NaN).
+        assert_eq!(
+            solver.lifting_analysis(&body(f64::NAN, 5.0, 0.0), 1000.0, 2000.0, &lifts, 4.0),
+            Err(StructuralError::OutOfRange)
+        );
+    }
+
+    /// `WindDrag` scales the wind force by Cd x Kz; factors of 1 reproduce
+    /// the plain `Wind` load (the system is linear and carries no gravity
+    /// without a Gravity load).
+    #[test]
+    fn wind_drag_and_height_factors_scale_the_force() {
+        let solver = ConstructionStructuralSolver::new(gallows(), 355.0);
+        let wind = |cd: f64, kz: f64| ConstructionLoad::WindDrag {
+            speed_ms: 20.0,
+            direction_deg: 0.0,
+            exposed_area_m2: 10.0,
+            application_node: 2,
+            drag_coefficient: cd,
+            height_factor: kz,
+        };
+        let base = solver
+            .analyze_at_phase(
+                PhaseId(2),
+                &[ConstructionLoad::Wind {
+                    speed_ms: 20.0,
+                    direction_deg: 0.0,
+                    exposed_area_m2: 10.0,
+                    application_node: 2,
+                }],
+            )
+            .unwrap();
+        let unit = solver
+            .analyze_at_phase(PhaseId(2), &[wind(1.0, 1.0)])
+            .unwrap();
+        assert!((unit.max_axial_stress_mpa - base.max_axial_stress_mpa).abs() < 1e-9);
+        let scaled = solver
+            .analyze_at_phase(PhaseId(2), &[wind(1.3, 1.2)])
+            .unwrap();
+        assert!(
+            (scaled.max_axial_stress_mpa / base.max_axial_stress_mpa - 1.56).abs() < 1e-9,
+            "{} vs {}",
+            scaled.max_axial_stress_mpa,
+            base.max_axial_stress_mpa
+        );
+        for bad in [0.0, -1.0, f64::NAN] {
+            assert!(matches!(
+                solver.analyze_at_phase(PhaseId(2), &[wind(bad, 1.0)]),
+                Err(StructuralError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                solver.analyze_at_phase(PhaseId(2), &[wind(1.0, bad)]),
+                Err(StructuralError::InvalidInput(_))
+            ));
+        }
+    }
+
+    /// Euler governs a slender strut: r = 25 mm on a 4 m pin-pin member is
+    /// lambda = 160 > lambda_p = pi sqrt(210000/355) = 76.4, so
+    /// sigma_cr = pi^2 x 210000 / 160^2 = 80.96 MPa. A 100 kN push is
+    /// 100 MPa: 0.28 of the 355 MPa allowable (old verdict: pass) but
+    /// 1.235 of the Euler capacity (fail).
+    #[test]
+    fn slender_compression_member_buckles_before_yield() {
+        let push = |kn: f64| ConstructionLoad::Docking {
+            force_kn: kn,
+            node: 1,
+        };
+        let solver = bar(0.025);
+        let r = solver.analyze_at_phase(PhaseId(1), &[push(100.0)]).unwrap();
+        assert!(r.max_axial_stress_mpa / 355.0 < 0.3);
+        assert!(!r.passed, "{:?}", r.notes);
+        assert!(
+            (r.max_utilization - 1.2352).abs() < 0.01,
+            "{}",
+            r.max_utilization
+        );
+        assert!(r.notes.iter().any(|n| n.contains("Euler")));
+        // The same magnitude in tension does not buckle.
+        let t = solver
+            .analyze_at_phase(PhaseId(1), &[push(-100.0)])
+            .unwrap();
+        assert!(t.passed, "{:?}", t.notes);
+        // A stocky member (r = 0.2 m, lambda = 20) is yield-governed and
+        // passes: 100 MPa < 355.
+        let s = bar(0.2)
+            .analyze_at_phase(PhaseId(1), &[push(100.0)])
+            .unwrap();
+        assert!(s.passed, "{:?}", s.notes);
+        // Without buckling data the check is stress-only and says so.
+        let mut plain = bar(0.025);
+        plain.buckling = None;
+        let p = plain.analyze_at_phase(PhaseId(1), &[push(100.0)]).unwrap();
+        assert!(p.passed);
+        assert!(p.notes.iter().any(|n| n.contains("no buckling data")));
+        // Bad section data is an error, not a silent pass.
+        assert!(matches!(
+            bar(f64::NAN).analyze_at_phase(PhaseId(1), &[push(100.0)]),
+            Err(StructuralError::InvalidInput(_))
+        ));
+    }
+
+    /// Regression (8B13): a NaN load value used to flow into the solver.
+    #[test]
+    fn non_finite_load_values_are_rejected() {
+        let solver = ConstructionStructuralSolver::new(gallows(), 355.0);
+        for load in [
+            ConstructionLoad::CraneLoad {
+                capacity_kn: f64::NAN,
+                dynamic_factor: 1.0,
+                node: 2,
+            },
+            ConstructionLoad::Docking {
+                force_kn: f64::INFINITY,
+                node: 2,
+            },
+            ConstructionLoad::Hydrostatic {
+                pressure_kpa: 1.0,
+                area_m2: f64::NAN,
+                node: 2,
+            },
+            ConstructionLoad::Wind {
+                speed_ms: f64::NAN,
+                direction_deg: 0.0,
+                exposed_area_m2: 10.0,
+                application_node: 2,
+            },
+        ] {
+            assert!(
+                matches!(
+                    solver.analyze_at_phase(PhaseId(2), &[load]),
+                    Err(StructuralError::InvalidInput(_))
+                ),
+                "{load:?}"
+            );
+        }
+        // A NaN element area is a model error, not a NaN stress.
+        let mut s = gallows();
+        s.elements[2].area_m2 = f64::NAN;
+        let solver = ConstructionStructuralSolver::new(s, 355.0);
+        assert!(solver
+            .analyze_at_phase(PhaseId(2), &[ConstructionLoad::Gravity])
+            .is_err());
+    }
+
+    #[test]
+    fn launch_tipping_is_not_reported_as_a_pass() {
+        let solver = ConstructionStructuralSolver::new(PartialStructure::default(), 355.0);
+        let vessel = VesselProject::new(
+            tpt_yard_core::ProjectId(1),
+            "Barge",
+            tpt_yard_core::VesselType::Sea(tpt_yard_core::SeaVesselType::FishingVessel),
+            tpt_yard_core::ConstructionMethod::SeaSlipwayLaunch,
+            vec![tpt_yard_core::BuildPhase::new(
+                tpt_yard_core::PhaseId(1),
+                "Complete",
+                1.0,
+            )],
+        )
+        .unwrap();
+        let weight = MassProperties {
+            mass_kg: 5_000_000.0,
+            cog: Vector3::new(60.0, 0.0, 6.0),
+        };
+        let r = solver
+            .launch_analysis(
+                &vessel,
+                &weight,
+                LaunchCase::Slipway {
+                    slope_deg: 3.0,
+                    way_length_m: 100.0,
+                    way_width_m: 4.0,
+                },
+            )
+            .unwrap();
+        assert_eq!(r.tipping_margin, None);
+        let nan_weight = MassProperties {
+            mass_kg: f64::NAN,
+            cog: Vector3::ZERO,
+        };
+        assert!(solver
+            .launch_analysis(
+                &vessel,
+                &nan_weight,
+                LaunchCase::Slipway {
+                    slope_deg: 3.0,
+                    way_length_m: 100.0,
+                    way_width_m: 4.0,
+                },
+            )
+            .is_err());
     }
 }
 

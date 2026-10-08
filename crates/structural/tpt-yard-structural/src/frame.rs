@@ -274,11 +274,10 @@ impl FrameModel {
             let dx = nb.position.0 - na.position.0;
             let dz = nb.position.1 - na.position.1;
             let l = (dx * dx + dz * dz).sqrt();
-            if l <= 0.0
-                || !e.area_m2.is_finite()
-                || e.area_m2 <= 0.0
-                || !e.inertia_m4.is_finite()
-                || e.inertia_m4 <= 0.0
+            if !crate::finite_positive(l)
+                || !crate::finite_positive(e.area_m2)
+                || !crate::finite_positive(e.inertia_m4)
+                || !crate::finite_positive(e.youngs_modulus_gpa)
             {
                 return Err(FrameError::OutOfRange);
             }
@@ -588,9 +587,6 @@ mod tests {
                 fix_rot: false,
             });
             let sol = model.solve_dense().unwrap();
-            for (i, (n_f, _v, m1, _m2)) in sol.member_forces.iter().enumerate() {
-                eprintln!("dbg: m{i}: N {n_f:.3e} M {m1:.3e}");
-            }
             let mut worst_axial = 0.0_f64;
             let mut worst_bending = 0.0_f64;
             for (n_f, _v, m1, m2) in &sol.member_forces {
