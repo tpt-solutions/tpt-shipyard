@@ -8,8 +8,12 @@ digital twin, the prismatic hull form, hulls from offsets tables
 import tpt_yard_py
 
 twin = tpt_yard_py.DigitalTwin.from_project_json(open("project.json").read())
+# A project file has no weight items: feed the real ones in (and the support condition).
+twin.add_weight_item(1, "hull block", "hull", 120000.0, 40.0, 0.0, 6.0, installed_by=1)
+twin.set_support("floating")
 twin.advance_phase(1)
 print(twin.weight_report()["design_weight_kg"])
+restored = tpt_yard_py.DigitalTwin.from_twin_json(twin.to_json())  # round-trips
 
 hull = tpt_yard_py.HullForm(140.0, 22.0, 0.72, 0.85)
 print(hull.hydrostatics(6.0)["displacement_t"])

@@ -40,7 +40,7 @@ import init, { WasmDigitalTwin } from "./pkg/tpt_yard_wasm.js";
 await init();
 const twin = new WasmDigitalTwin(projectJson);
 
-twin.advance_next();                  // erect the next block
+twin.advance_next();                  // AdvanceResult.Advanced (0) | Complete | NotReady | Unsound | Error
 const verts = twin.get_geometry();    // Float32Array triples for WebGL
 const report = JSON.parse(twin.get_weight_report());
 console.log(report.installed_kg, report.cog);
@@ -48,7 +48,7 @@ console.log(report.installed_kg, report.cog);
 
 ## How it works
 
-- One weight item per activity is synthesised from the phase design weights, laid out along +X; keel-block supports span the plan automatically.
+- `new(projectJson)` builds a **demo** twin: a project file has no weight items, so one is synthesised per activity (equal share of the design weight, CoG at `index*10` m) on synthetic keel blocks — reports are illustrative. Use `from_twin_json` (a document from `DigitalTwin::to_json`) for real weight data.
 - Geometry is a box per completed erection step in plan order — dashboards that carry real block meshes swap the buffer source, the report path is unchanged.
 
 ## Verification

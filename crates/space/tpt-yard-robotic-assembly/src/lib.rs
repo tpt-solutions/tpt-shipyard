@@ -173,6 +173,9 @@ pub enum ArmError {
     JointLinkMismatch,
     /// A joint value is outside its range.
     JointRangeViolation,
+    /// An input (pose, joint value, obstacle, clearance or arm parameter)
+    /// is NaN or infinite. The named input is reported.
+    NonFiniteInput(&'static str),
 }
 
 impl fmt::Display for ArmError {
@@ -180,6 +183,7 @@ impl fmt::Display for ArmError {
         match self {
             ArmError::JointLinkMismatch => f.write_str("link lengths must match the joint count"),
             ArmError::JointRangeViolation => f.write_str("joint value outside its range"),
+            ArmError::NonFiniteInput(what) => write!(f, "non-finite input: {what}"),
         }
     }
 }
@@ -223,6 +227,20 @@ impl RoboticArm {
         }
     }
 
+    /// Rejects NaN/inf arm parameters (links, ranges, velocities, base).
+    fn check_arm_finite(&self) -> Result<(), ArmError> {
+        let ok = self.link_lengths_m.iter().all(|l| l.is_finite())
+            && self.joints.iter().all(|j| {
+                j.range.0.is_finite() && j.range.1.is_finite() && j.max_velocity.is_finite()
+            })
+            && pose_is_finite(&self.base);
+        if ok {
+            Ok(())
+        } else {
+            Err(ArmError::NonFiniteInput("arm parameters"))
+        }
+    }
+
     /// Forward kinematics: pose of the end-effector for joint values
     /// `q` (yaw accumulates; Z stays in the work plane).
     ///
@@ -233,8 +251,13 @@ impl RoboticArm {
     ///
     /// # Errors
     ///
-    /// [`ArmError::JointLinkMismatch`] if `q.len() != joints.len()`.
+    /// [`ArmError::JointLinkMismatch`] if `q.len() != joints.len()`;
+    /// [`ArmError::NonFiniteInput`] on NaN/inf joint values or arm data.
     pub fn forward_kinematics(&self, q: &[f64]) -> Result<Pose, ArmError> {
+        self.check_arm_finite()?;
+        if q.iter().any(|v| !v.is_finite()) {
+            return Err(ArmError::NonFiniteInput("joint values"));
+        }
         if q.len() != self.joints.len() || self.joints.len() != self.link_lengths_m.len() {
             return Err(ArmError::JointLinkMismatch);
         }
@@ -269,8 +292,13 @@ impl RoboticArm {
     ///
     /// # Errors
     ///
-    /// [`ArmError::JointLinkMismatch`] if joints/links disagree.
+    /// [`ArmError::JointLinkMismatch`] if joints/links disagree;
+    /// [`ArmError::NonFiniteInput`] on a NaN/inf target or arm data.
     pub fn inverse_kinematics(&self, target: &Pose) -> Result<Option<Vec<f64>>, ArmError> {
+        self.check_arm_finite()?;
+        if !pose_is_finite(target) {
+            return Err(ArmError::NonFiniteInput("target pose"));
+        }
         if self.joints.len() != self.link_lengths_m.len() {
             return Err(ArmError::JointLinkMismatch);
         }
@@ -445,7 +473,9 @@ impl RoboticArm {
     ///
     /// # Errors
     ///
-    /// [`ArmError::JointLinkMismatch`] if start/goal dimensions disagree.
+    /// [`ArmError::JointLinkMismatch`] if start/goal dimensions disagree;
+    /// [`ArmError::NonFiniteInput`] on NaN/inf poses, obstacles, clearance
+    /// or arm data (checked up front, so no input can make the planner spin).
     pub fn plan_path(
         &self,
         start: &Pose,
@@ -453,6 +483,21 @@ impl RoboticArm {
         obstacles: &[CollisionObject],
         clearance_m: f64,
     ) -> Result<Option<MotionPlan>, ArmError> {
+        self.check_arm_finite()?;
+        if !pose_is_finite(start) || !pose_is_finite(goal) {
+            return Err(ArmError::NonFiniteInput("start/goal pose"));
+        }
+        if !clearance_m.is_finite() {
+            return Err(ArmError::NonFiniteInput("clearance"));
+        }
+        if obstacles.iter().any(|o| {
+            !o.centre.x.is_finite()
+                || !o.centre.y.is_finite()
+                || !o.centre.z.is_finite()
+                || !o.radius.is_finite()
+        }) {
+            return Err(ArmError::NonFiniteInput("obstacle"));
+        }
         let q_start = self.inverse_kinematics(start)?;
         let q_goal = self.inverse_kinematics(goal)?;
         let (Some(q_start), Some(q_goal)) = (q_start, q_goal) else {
@@ -467,12 +512,9 @@ impl RoboticArm {
         for (idx, g) in q_goal.iter_mut().enumerate() {
             let s0 = q_start[idx];
             let two_pi = 2.0 * std::f64::consts::PI;
-            while *g - s0 > std::f64::consts::PI {
-                *g -= two_pi;
-            }
-            while s0 - *g > std::f64::consts::PI {
-                *g += two_pi;
-            }
+            // Closed form (no subtract loop: a huge joint range would
+            // never converge).
+            *g = s0 + yaw_diff(*g, s0);
             // Keep the representation inside the joint range if possible.
             let (lo, hi) = self.joints[idx].range;
             if (*g < lo || *g > hi) && hi - lo >= two_pi {
@@ -666,6 +708,23 @@ impl RoboticArm {
     /// Grasp-point planning for a box-like component: approach poses on the
     /// two long side faces, grip force from the handling acceleration.
     pub fn grasp_planning(&self, component: &ComponentSpec) -> GraspPlan {
+        // NaN/inf (or negative) component data can never be grasped.
+        let c = component;
+        if !(c.mass_kg.is_finite()
+            && c.mass_kg >= 0.0
+            && c.centre.x.is_finite()
+            && c.centre.y.is_finite()
+            && c.centre.z.is_finite()
+            && c.dimensions.x.is_finite()
+            && c.dimensions.y.is_finite()
+            && self.check_arm_finite().is_ok())
+        {
+            return GraspPlan {
+                grasp_points: Vec::new(),
+                required_force_n: f64::INFINITY,
+                feasible: false,
+            };
+        }
         let cx = component.centre.x;
         let cy = component.centre.y;
         // Grasp on the faces of the *long* axis: the jaws close on the
@@ -736,6 +795,13 @@ pub struct ComponentSpec {
     pub centre: Vector3,
     /// Bounding dimensions, m.
     pub dimensions: Vector3,
+}
+
+fn pose_is_finite(p: &Pose) -> bool {
+    p.position.x.is_finite()
+        && p.position.y.is_finite()
+        && p.position.z.is_finite()
+        && p.yaw_rad.is_finite()
 }
 
 fn joint_dist(a: &[f64], b: &[f64]) -> f64 {
@@ -1116,5 +1182,102 @@ mod tests {
             arm.inverse_kinematics(&Pose::origin()),
             Err(ArmError::JointLinkMismatch)
         );
+    }
+
+    /// Regression (phase 8, review 8A15/8B13): NaN and infinite inputs are
+    /// errors at every public planning entry point, never a hang or a
+    /// silently poisoned plan.
+    #[test]
+    fn non_finite_inputs_are_errors_not_hangs() {
+        let arm = two_link();
+        let bad = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+        let ok = Pose {
+            position: Vector3::new(1.0, 0.5, 0.0),
+            yaw_rad: 0.0,
+        };
+        for b in bad {
+            let pose = |x: f64, y: f64, yaw: f64| Pose {
+                position: Vector3::new(x, y, 0.0),
+                yaw_rad: yaw,
+            };
+            for p in [pose(b, 0.5, 0.0), pose(1.0, b, 0.0), pose(1.0, 0.5, b)] {
+                assert!(matches!(
+                    arm.inverse_kinematics(&p),
+                    Err(ArmError::NonFiniteInput(_))
+                ));
+                assert!(matches!(
+                    arm.plan_path(&p, &ok, &[], 0.1),
+                    Err(ArmError::NonFiniteInput(_))
+                ));
+                assert!(matches!(
+                    arm.plan_path(&ok, &p, &[], 0.1),
+                    Err(ArmError::NonFiniteInput(_))
+                ));
+            }
+            assert!(matches!(
+                arm.forward_kinematics(&[b, 0.1]),
+                Err(ArmError::NonFiniteInput(_))
+            ));
+            assert!(matches!(
+                arm.plan_path(&ok, &ok, &[], b),
+                Err(ArmError::NonFiniteInput(_))
+            ));
+            let obstacle = CollisionObject {
+                centre: Vector3::new(b, 0.0, 0.0),
+                radius: 0.2,
+            };
+            assert!(matches!(
+                arm.plan_path(&ok, &ok, &[obstacle], 0.1),
+                Err(ArmError::NonFiniteInput(_))
+            ));
+            // Corrupt arm data.
+            let mut broken = two_link();
+            broken.link_lengths_m[0] = b;
+            assert!(matches!(
+                broken.inverse_kinematics(&ok),
+                Err(ArmError::NonFiniteInput(_))
+            ));
+            let mut broken = two_link();
+            broken.joints[0].range = (-b.abs(), 1.0);
+            assert!(matches!(
+                broken.plan_path(&ok, &ok, &[], 0.1),
+                Err(ArmError::NonFiniteInput(_))
+            ));
+            // Grasp planning is infallible but must refuse non-finite parts.
+            let comp = ComponentSpec {
+                id: 1,
+                name: "bad".into(),
+                mass_kg: b,
+                centre: Vector3::new(1.0, 0.0, 0.0),
+                dimensions: Vector3::new(1.0, 1.0, 1.0),
+            };
+            let g = arm.grasp_planning(&comp);
+            assert!(!g.feasible && g.grasp_points.is_empty());
+        }
+    }
+
+    /// Regression: the joint wrap in `plan_path` was a subtract loop that
+    /// never terminates for a huge joint range.
+    #[test]
+    fn plan_path_terminates_with_huge_joint_range() {
+        let arm = RoboticArm::new(
+            RobotId(9),
+            vec![
+                Joint::revolute(-1e300, 1e300, 1.0),
+                Joint::revolute(-1e300, 1e300, 1.0),
+            ],
+            vec![2.0, 2.0],
+            EndEffector::Camera,
+        );
+        let a = Pose {
+            position: Vector3::new(2.0, 1.0, 0.0),
+            yaw_rad: 0.0,
+        };
+        let b = Pose {
+            position: Vector3::new(-1.0, 2.0, 0.0),
+            yaw_rad: 0.0,
+        };
+        // Any outcome (plan or none) is fine; returning at all is the test.
+        let _ = arm.plan_path(&a, &b, &[], 0.1);
     }
 }

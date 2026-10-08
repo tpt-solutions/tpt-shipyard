@@ -53,7 +53,7 @@
 <body>
 <header>
   <h1>tpt-shipyard</h1>
-  <span>construction digital twin — WebAssembly + three.js</span>
+  <span>construction digital twin — WebAssembly + three.js · DEMO DATA: equal block weights on synthetic supports, not an engineering result</span>
 </header>
 <main>
   <div class="panel" id="stage">
@@ -354,10 +354,10 @@ if (mod) {
     autoBtn.disabled = true;
     stepBtn.disabled = true;
     timer = setInterval(() => {
-      const sound = twin.advance_next();
+      const result = twin.advance_next(); // AdvanceResult: 0 Advanced, 1 Complete, 2 NotReady, 3 Unsound, 4 Error
       refresh();
       // Review 7E: stop on completion AND on a failed (unsound) step.
-      if (!sound || twin.completed_count() >= BLOCKS) {
+      if (result !== 0 || twin.completed_count() >= BLOCKS) {
         stopRun();
         autoBtn.textContent = "Run to completion";
         refresh();

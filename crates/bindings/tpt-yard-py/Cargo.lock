@@ -196,6 +196,7 @@ dependencies = [
  "tpt-yard-digital-twin",
  "tpt-yard-hydrostatics",
  "tpt-yard-scheduling",
+ "tpt-yard-weight",
 ]
 
 [[package]]

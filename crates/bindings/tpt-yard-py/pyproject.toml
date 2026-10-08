@@ -17,5 +17,8 @@ classifiers = [
 
 [tool.maturin]
 module-name = "tpt_yard_py"
+# Type information: for a pure-Rust module maturin picks up `tpt_yard_py.pyi`
+# and `py.typed` from the crate root and ships them inside the `tpt_yard_py`
+# package of the wheel (verified by tests/typing_smoke.py).
 # abi3 is not enabled (pyo3 0.22 builds per-interpreter wheels); CI builds
 # one wheel per supported Python.
