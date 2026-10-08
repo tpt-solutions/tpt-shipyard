@@ -207,6 +207,12 @@ impl Drydock {
             return Err(DockError::InvalidVessel);
         }
         let floating_draft = floating_draft_m(vessel);
+        if ![self.length_m, self.width_m, self.depth_m]
+            .iter()
+            .all(|d| d.is_finite() && *d > 0.0)
+        {
+            return Err(DockError::VesselDoesNotFit);
+        }
         if vessel.breadth_m > self.width_m
             || vessel.length_m > self.length_m
             || block_height_m + floating_draft + 0.5 > self.depth_m
@@ -401,11 +407,7 @@ pub fn ballast_plan(
     target_gm_m: Option<f64>,
 ) -> Result<BallastPlan, DockError> {
     let target = target_gm_m.unwrap_or(MIN_GM_M);
-    if vessel.launch_weight_kg <= 0.0
-        || vessel.length_m <= 0.0
-        || vessel.breadth_m <= 0.0
-        || vessel.block_coefficient <= 0.0
-    {
+    if !valid_vessel(vessel) || !target.is_finite() {
         return Err(DockError::InvalidVessel);
     }
     if vessel
@@ -998,6 +1000,40 @@ mod tests {
         // Empty tank: no shift.
         let r0 = keel_reaction_distribution(&vb, &[0.0], 0.0, 9);
         assert!(r0.centroid_from_midship_m.abs() < 1e-9);
+    }
+
+    /// Regression (8B13): NaN / infinite inputs are rejected (the old
+    /// `<= 0.0` guards let NaN through into the sequence).
+    #[test]
+    fn non_finite_inputs_are_rejected() {
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                dock().flooding_sequence(&barge(), bad),
+                Err(DockError::InvalidFloodRate)
+            );
+            let mut v = barge();
+            v.launch_weight_kg = bad;
+            assert_eq!(
+                dock().flooding_sequence(&v, 100.0),
+                Err(DockError::InvalidVessel)
+            );
+            assert_eq!(ballast_plan(&v, None), Err(DockError::InvalidVessel));
+            let mut v = barge();
+            v.block_coefficient = bad;
+            assert_eq!(ballast_plan(&v, None), Err(DockError::InvalidVessel));
+            assert_eq!(
+                ballast_plan(&barge(), Some(bad)),
+                Err(DockError::InvalidVessel)
+            );
+            let d = Drydock {
+                depth_m: bad,
+                ..dock()
+            };
+            assert_eq!(
+                d.flooding_sequence(&barge(), 100.0),
+                Err(DockError::VesselDoesNotFit)
+            );
+        }
     }
 
     #[test]

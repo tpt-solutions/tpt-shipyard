@@ -51,6 +51,12 @@ use tpt_yard_core::Vector3;
 use tpt_yard_drydock::{DockedVessel, Drydock};
 use tpt_yard_weight::WeightModel;
 
+/// True for a finite, strictly positive value (`x <= 0.0` guards let NaN
+/// through).
+fn finite_positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
 const RHO_SEA: f64 = 1025.0;
 const G: f64 = 9.81;
 /// Allowable way pressure at the end poppet, MPa (class screening).
@@ -209,6 +215,35 @@ pub struct LaunchAnalysis {
 }
 
 impl LaunchAnalysis {
+    /// Names the first non-finite or non-positive geometry/mass input, if
+    /// any (friction must be finite and non-negative).
+    fn invalid_input(&self) -> Option<&'static str> {
+        let positive = [
+            (self.vessel_weight.mass_kg, "launch mass"),
+            (self.way_length_m, "way length"),
+            (self.way_width_m, "way width"),
+            (self.end_bearing_m, "end bearing length"),
+            (self.immersion_length_m, "immersion length"),
+            (self.block_coefficient, "block coefficient"),
+            (self.breadth_m, "breadth"),
+        ];
+        if let Some((_, what)) = positive.iter().find(|(v, _)| !finite_positive(*v)) {
+            return Some(what);
+        }
+        if !self.poppet_to_cog_m.is_finite() {
+            return Some("poppet-to-CoG distance");
+        }
+        if !self.friction_coefficient.is_finite() || self.friction_coefficient < 0.0 {
+            return Some("friction coefficient");
+        }
+        if let LaunchMethod::Slipway { slope_deg, .. } = self.launch_method {
+            if !slope_deg.is_finite() {
+                return Some("slope");
+            }
+        }
+        None
+    }
+
     /// Runs the slipway end-launch calculation chain.
     ///
     /// # Panics
@@ -237,6 +272,18 @@ impl LaunchAnalysis {
                 };
             }
         };
+        if let Some(what) = self.invalid_input() {
+            return SlipwayLaunchResult {
+                sliding_velocity_ms: 0.0,
+                way_pressure_mpa: Vec::new(),
+                per_way_load_kn: 0.0,
+                tip_up_risk: false,
+                entry_angle_deg: 0.0,
+                slamming_pressure_mpa: 0.0,
+                safe: false,
+                notes: vec![format!("invalid input: {what} must be finite and positive")],
+            };
+        }
         let theta = slope_deg.to_radians();
         let w = self.vessel_weight.mass_kg;
 
@@ -411,6 +458,17 @@ impl LaunchAnalysis {
                 };
             }
         };
+        if let Some(what) = self.invalid_input() {
+            return DynamicLaunchResult {
+                samples: Vec::new(),
+                end: LaunchEnd::Unresolved,
+                duration_s: 0.0,
+                end_velocity_ms: 0.0,
+                buoyancy_relief_at_pivot_pct: 0.0,
+                pivot_moment_knm: 0.0,
+                notes: vec![format!("invalid input: {what} must be finite and positive")],
+            };
+        }
         let theta = slope_deg.to_radians();
         let w = self.vessel_weight.mass_kg;
         let weight_kn = w * G / 1000.0;
@@ -634,6 +692,15 @@ impl LaunchAnalysis {
     pub fn launch_stability(&self, weight_model: &WeightModel) -> StabilityResult {
         let mut notes = Vec::new();
         let mass = weight_model.total_weight();
+        if self.invalid_input().is_some() {
+            notes.push("invalid launch geometry: stability cannot be assessed".into());
+            return StabilityResult {
+                gm_m: 0.0,
+                draft_m: 0.0,
+                stable: false,
+                notes,
+            };
+        }
         // An empty (or zero-mass) weight model carries no information: the
         // old fallback to the design CoG with zero mass reported GM from a
         // zero draft and `stable = true`.
@@ -987,6 +1054,37 @@ mod tests {
         let weight_knm = 2.0 * 4_000_000.0 * 9.81 / 1000.0 * 120.0; // x2: both sides of the way end contribute
         assert!(peak < weight_knm, "{peak} vs bound {weight_knm}");
         assert!(mags.first().unwrap() < &peak);
+    }
+
+    /// Regression (8B13): NaN / infinite inputs fail the screen instead of
+    /// flowing through `<= 0.0` guards.
+    #[test]
+    fn non_finite_inputs_fail_the_screen() {
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut a = analysis(70.0);
+            a.way_length_m = bad;
+            let r = a.slipway_launch();
+            assert!(!r.safe && r.sliding_velocity_ms == 0.0, "{:?}", r.notes);
+            assert!(r.notes.iter().any(|n| n.contains("way length")));
+            assert_eq!(a.dynamic_launch().end, LaunchEnd::Unresolved);
+
+            let mut a = analysis(70.0);
+            a.vessel_weight.mass_kg = bad;
+            assert!(!a.slipway_launch().safe);
+            let mut a = analysis(70.0);
+            a.friction_coefficient = bad;
+            assert!(!a.slipway_launch().safe);
+            let mut a = analysis(70.0);
+            a.launch_method = LaunchMethod::Slipway {
+                slope_deg: bad,
+                ways: 2,
+            };
+            assert!(!a.slipway_launch().safe);
+            assert!(
+                !a.launch_stability(&WeightModel::new(1.0, Vector3::new(0.0, 0.0, 0.0)))
+                    .stable
+            );
+        }
     }
 
     /// Regression (8A19): an empty weight model is not "stable".

@@ -34,6 +34,12 @@
 
 use tpt_yard_core::Material;
 
+/// True for a finite, strictly positive value (`x <= 0.0` guards let NaN
+/// through; infinity is also meaningless for these inputs).
+fn finite_positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
 /// Coriolis comfort assessment.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CoriolisReport {
@@ -136,7 +142,11 @@ impl HabitatDesigner {
     /// Builder: explicit radius for [`HabitatType::Custom`] sizing.
     #[must_use]
     pub fn with_custom_radius_m(mut self, radius_m: f64) -> Self {
-        self.custom_radius_m = radius_m.max(0.0);
+        self.custom_radius_m = if radius_m.is_finite() {
+            radius_m.max(0.0)
+        } else {
+            0.0
+        };
         self
     }
 
@@ -200,7 +210,12 @@ impl HabitatDesigner {
             // silently assumed 100 m.
             HabitatType::Custom => self.custom_radius_m,
         };
-        if radius <= 0.0 {
+        if !finite_positive(radius)
+            || !habitat_mass_kg.is_finite()
+            || habitat_mass_kg < 0.0
+            || !finite_positive(safety_factor)
+            || !finite_positive(self.material.yield_mpa)
+        {
             return StructuralDesign::default();
         }
         // 1 g design point by default (documented; callers re-run for Mars-g).
@@ -442,6 +457,29 @@ mod tests {
             r.structure_mass_kg
         );
         assert!(cyl(400.0).structure_mass_kg > r.structure_mass_kg);
+    }
+
+    /// Regression (8B13): NaN / infinite inputs give an empty design, not a
+    /// NaN-filled one (`NaN <= 0.0` is false, so the old guard passed).
+    #[test]
+    fn non_finite_inputs_give_an_empty_design() {
+        let d = designer(100.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(d.structural_design(bad, 2.0), StructuralDesign::default());
+            assert_eq!(d.structural_design(1e6, bad), StructuralDesign::default());
+            assert_eq!(
+                designer(bad).structural_design(1e6, 2.0),
+                StructuralDesign::default()
+            );
+        }
+        assert_eq!(d.structural_design(-1.0, 2.0), StructuralDesign::default());
+        assert_eq!(
+            HabitatDesigner::new(HabitatType::Custom, Material::aa5083())
+                .with_custom_radius_m(f64::NAN)
+                .custom_radius_m,
+            0.0
+        );
+        assert!(d.structural_design(1e6, 2.0).shell_thickness_mm.is_finite());
     }
 
     #[test]
