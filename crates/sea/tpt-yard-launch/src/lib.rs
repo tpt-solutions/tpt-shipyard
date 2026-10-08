@@ -51,6 +51,12 @@ use tpt_yard_core::Vector3;
 use tpt_yard_drydock::{DockedVessel, Drydock};
 use tpt_yard_weight::WeightModel;
 
+/// True for a finite, strictly positive value (`x <= 0.0` guards let NaN
+/// through).
+fn finite_positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
 const RHO_SEA: f64 = 1025.0;
 const G: f64 = 9.81;
 /// Allowable way pressure at the end poppet, MPa (class screening).
@@ -93,6 +99,8 @@ pub struct SlipwayLaunchResult {
     pub sliding_velocity_ms: f64,
     /// Way pressure at sample points along the travel, MPa.
     pub way_pressure_mpa: Vec<f64>,
+    /// Full-contact load carried by each way, kN (`W cos(theta) / ways`).
+    pub per_way_load_kn: f64,
     /// True if the stern would tip about the way end before buoyancy
     /// catches it.
     pub tip_up_risk: bool,
@@ -207,6 +215,35 @@ pub struct LaunchAnalysis {
 }
 
 impl LaunchAnalysis {
+    /// Names the first non-finite or non-positive geometry/mass input, if
+    /// any (friction must be finite and non-negative).
+    fn invalid_input(&self) -> Option<&'static str> {
+        let positive = [
+            (self.vessel_weight.mass_kg, "launch mass"),
+            (self.way_length_m, "way length"),
+            (self.way_width_m, "way width"),
+            (self.end_bearing_m, "end bearing length"),
+            (self.immersion_length_m, "immersion length"),
+            (self.block_coefficient, "block coefficient"),
+            (self.breadth_m, "breadth"),
+        ];
+        if let Some((_, what)) = positive.iter().find(|(v, _)| !finite_positive(*v)) {
+            return Some(what);
+        }
+        if !self.poppet_to_cog_m.is_finite() {
+            return Some("poppet-to-CoG distance");
+        }
+        if !self.friction_coefficient.is_finite() || self.friction_coefficient < 0.0 {
+            return Some("friction coefficient");
+        }
+        if let LaunchMethod::Slipway { slope_deg, .. } = self.launch_method {
+            if !slope_deg.is_finite() {
+                return Some("slope");
+            }
+        }
+        None
+    }
+
     /// Runs the slipway end-launch calculation chain.
     ///
     /// # Panics
@@ -215,7 +252,7 @@ impl LaunchAnalysis {
     /// `safe: false` with notes.
     pub fn slipway_launch(&self) -> SlipwayLaunchResult {
         let mut notes = Vec::new();
-        let (slope_deg, _ways) = match self.launch_method {
+        let (slope_deg, ways) = match self.launch_method {
             LaunchMethod::Slipway { slope_deg, ways } => (slope_deg, ways),
             _ => {
                 // No fake slipway statics for other launch methods — return
@@ -223,6 +260,7 @@ impl LaunchAnalysis {
                 return SlipwayLaunchResult {
                     sliding_velocity_ms: 0.0,
                     way_pressure_mpa: Vec::new(),
+                    per_way_load_kn: 0.0,
                     tip_up_risk: false,
                     entry_angle_deg: 0.0,
                     slamming_pressure_mpa: 0.0,
@@ -234,6 +272,18 @@ impl LaunchAnalysis {
                 };
             }
         };
+        if let Some(what) = self.invalid_input() {
+            return SlipwayLaunchResult {
+                sliding_velocity_ms: 0.0,
+                way_pressure_mpa: Vec::new(),
+                per_way_load_kn: 0.0,
+                tip_up_risk: false,
+                entry_angle_deg: 0.0,
+                slamming_pressure_mpa: 0.0,
+                safe: false,
+                notes: vec![format!("invalid input: {what} must be finite and positive")],
+            };
+        }
         let theta = slope_deg.to_radians();
         let w = self.vessel_weight.mass_kg;
 
@@ -274,14 +324,27 @@ impl LaunchAnalysis {
             pivot_load_n / 1000.0
         ));
 
-        // --- 2. Launch velocity (energy balance over the way travel) --------
-        let travel = self.way_length_m;
-        let a = G * (theta.sin() - self.friction_coefficient * theta.cos());
-        let sliding_velocity_ms = if a > 0.0 {
-            (2.0 * a * travel).sqrt()
+        // --- 2. Launch velocity ---------------------------------------------
+        // From the same buoyancy-relief model as `dynamic_launch` (buoyancy
+        // relieves the friction and adds an up-slope component; water drag
+        // acts once the stern is wet). The old pure energy balance
+        // `sqrt(2 g L (sin - mu cos))` ignored that buoyancy and reported
+        // ~8.7 m/s where the dynamic run arrives at < 3 m/s, overstating the
+        // slamming pressure ~9x.
+        let sliding_velocity_ms = self.dynamic_launch().end_velocity_ms;
+
+        // Way loads: `way_width_m` is the total width, so the pressure
+        // already spreads the weight over every way; the per-way load is
+        // the weight component divided by the way count.
+        let per_way_load_kn = if ways > 0 {
+            w * G * theta.cos() / 1000.0 / f64::from(ways)
         } else {
             0.0
         };
+        notes.push(format!(
+            "{ways} ways, {per_way_load_kn:.0} kN per way at full contact; site sea-state limit {}",
+            self.site.max_sea_state
+        ));
 
         // --- 3. Tip-up check -------------------------------------------------
         // Buoyancy grows with immersion travel; the vessel floats off when
@@ -316,6 +379,10 @@ impl LaunchAnalysis {
             0.5 * RHO_SEA * v_vertical * v_vertical * C_IMPACT / 1_000_000.0;
 
         let mut safe = !tip_up_risk;
+        if ways == 0 {
+            notes.push("slipway launch needs at least one way".into());
+            safe = false;
+        }
         if pivot_mpa > MAX_WAY_PRESSURE_MPA {
             notes.push(format!(
                 "end-poppet pressure {pivot_mpa:.2} MPa exceeds the {MAX_WAY_PRESSURE_MPA} MPa limit"
@@ -330,12 +397,33 @@ impl LaunchAnalysis {
         SlipwayLaunchResult {
             sliding_velocity_ms,
             way_pressure_mpa,
+            per_way_load_kn,
             tip_up_risk,
             entry_angle_deg,
             slamming_pressure_mpa,
             safe,
             notes,
         }
+    }
+
+    /// Whether a launch may proceed in the forecast sea state: the site's
+    /// `max_sea_state` is the operational (Douglas) limit.
+    pub fn sea_state_permits(&self, forecast_sea_state: u32) -> bool {
+        forecast_sea_state <= self.site.max_sea_state
+    }
+
+    /// [`slipway_launch`](Self::slipway_launch) gated by a forecast sea
+    /// state: above the site limit the screen fails with a note.
+    pub fn slipway_launch_in_sea_state(&self, forecast_sea_state: u32) -> SlipwayLaunchResult {
+        let mut result = self.slipway_launch();
+        if !self.sea_state_permits(forecast_sea_state) {
+            result.notes.push(format!(
+                "forecast sea state {forecast_sea_state} exceeds the site limit {}",
+                self.site.max_sea_state
+            ));
+            result.safe = false;
+        }
+        result
     }
 
     /// Dynamic end-launch simulation: time-stepped motion down the ways.
@@ -370,6 +458,17 @@ impl LaunchAnalysis {
                 };
             }
         };
+        if let Some(what) = self.invalid_input() {
+            return DynamicLaunchResult {
+                samples: Vec::new(),
+                end: LaunchEnd::Unresolved,
+                duration_s: 0.0,
+                end_velocity_ms: 0.0,
+                buoyancy_relief_at_pivot_pct: 0.0,
+                pivot_moment_knm: 0.0,
+                notes: vec![format!("invalid input: {what} must be finite and positive")],
+            };
+        }
         let theta = slope_deg.to_radians();
         let w = self.vessel_weight.mass_kg;
         let weight_kn = w * G / 1000.0;
@@ -552,9 +651,10 @@ impl LaunchAnalysis {
         flood_rate_m3_hr: f64,
     ) -> Result<tpt_yard_drydock::FloodingSequence, String> {
         let draft = self.launch_draft_m();
-        if draft + 0.5 > dock.depth_m {
+        let blocks = tpt_yard_drydock::DEFAULT_KEEL_BLOCK_HEIGHT_M;
+        if blocks + draft + 0.5 > dock.depth_m {
             return Err(format!(
-                "launch draft {draft:.2} m (+0.5 m under-keel) exceeds the dock depth {:.2} m",
+                "launch draft {draft:.2} m on {blocks:.1} m keel blocks (+0.5 m under-keel) exceeds the dock depth {:.2} m",
                 dock.depth_m
             ));
         }
@@ -570,6 +670,10 @@ impl LaunchAnalysis {
         dock.flooding_sequence(&vessel, flood_rate_m3_hr)
             .map_err(|e| e.to_string())
     }
+
+    // (BM coefficient: `launch_stability` below uses BM = Cwp B^2 / (12 Cb
+    // T), same as `tpt_yard_drydock::gm_m`. Whether it should be Cwp^2 is an
+    // open question left unresolved on purpose; see the note in gm_m.)
 
     /// Launch draft, m.
     pub fn launch_draft_m(&self) -> f64 {
@@ -588,9 +692,36 @@ impl LaunchAnalysis {
     pub fn launch_stability(&self, weight_model: &WeightModel) -> StabilityResult {
         let mut notes = Vec::new();
         let mass = weight_model.total_weight();
-        let cog = weight_model
-            .centre_of_gravity()
-            .unwrap_or(self.vessel_weight.cog);
+        if self.invalid_input().is_some() {
+            notes.push("invalid launch geometry: stability cannot be assessed".into());
+            return StabilityResult {
+                gm_m: 0.0,
+                draft_m: 0.0,
+                stable: false,
+                notes,
+            };
+        }
+        // An empty (or zero-mass) weight model carries no information: the
+        // old fallback to the design CoG with zero mass reported GM from a
+        // zero draft and `stable = true`.
+        let Ok(cog) = weight_model.centre_of_gravity() else {
+            notes.push("empty weight model: launch stability cannot be assessed".into());
+            return StabilityResult {
+                gm_m: 0.0,
+                draft_m: 0.0,
+                stable: false,
+                notes,
+            };
+        };
+        if !(mass.is_finite() && mass > 0.0) {
+            notes.push("empty weight model: launch stability cannot be assessed".into());
+            return StabilityResult {
+                gm_m: 0.0,
+                draft_m: 0.0,
+                stable: false,
+                notes,
+            };
+        }
         let draft =
             mass / (RHO_SEA * self.block_coefficient * self.immersion_length_m * self.breadth_m);
         let cwp = (1.0 + 2.0 * self.block_coefficient) / 3.0;
@@ -667,7 +798,8 @@ mod tests {
         let ok = analysis(70.0).slipway_launch();
         assert!(!ok.tip_up_risk);
         assert!(ok.safe, "notes: {:?}", ok.notes);
-        assert!(ok.sliding_velocity_ms > 3.0);
+        // Buoyancy-relieved run: arrives slowly (see the velocity test).
+        assert!(ok.sliding_velocity_ms > 1.0 && ok.sliding_velocity_ms < 3.0);
         assert_eq!(ok.entry_angle_deg, 3.0);
 
         // Degenerate launch: CoG 40 m from the way end tips before floating.
@@ -701,17 +833,67 @@ mod tests {
         );
     }
 
+    /// Regression (8A19): the static way-end velocity comes from the same
+    /// buoyancy-relief model as `dynamic_launch`, not the buoyancy-free
+    /// energy balance (8.729 m/s, 3x too fast). Independent hand bound for
+    /// the reference case: buoyancy fraction beta(s) = k s^2 with k = rho
+    /// Cb B sin(th) / W = 2.1458e-4 /m^2 reaches 1 (afloat) at s_f =
+    /// 1/sqrt(k) = 68.27 m, and the drag-free energy balance over that
+    /// stretch is v^2 = 2 g (sin th - mu cos th) (2 s_f / 3) = 28.90, i.e.
+    /// v <= 5.376 m/s; water drag then brings it to ~2.62 m/s (an
+    /// independent re-implementation of the same ODE at dt 0.02 and 0.005
+    /// gives 2.6174 and 2.6179 m/s). Slamming pressure follows the vertical
+    /// component: 0.5 * 1025 * (2.6174 sin 3deg)^2 * 4 = 38.5 Pa.
     #[test]
-    fn sliding_velocity_matches_energy_balance() {
-        // Review 7D: independent hand-computed value, not a re-derivation
-        // of the same expression. a = g(sin 3 - 0.02 cos 3) = 0.3174844;
-        // v = sqrt(2 a L) = sqrt(2 * 0.3174844 * 120) = 8.72904 m/s.
-        let r = analysis(70.0).slipway_launch();
+    fn static_velocity_uses_the_dynamic_buoyancy_model() {
+        let a = analysis(70.0);
+        let r = a.slipway_launch();
+        let d = a.dynamic_launch();
+        assert_eq!(d.end, LaunchEnd::Afloat);
+        assert!((r.sliding_velocity_ms - d.end_velocity_ms).abs() < 1e-12);
         assert!(
-            (r.sliding_velocity_ms - 8.7290).abs() < 1e-3,
+            (r.sliding_velocity_ms - 2.6174).abs() < 0.01,
             "{}",
             r.sliding_velocity_ms
         );
+        assert!(r.sliding_velocity_ms < 5.3757);
+        assert!(
+            (r.slamming_pressure_mpa - 3.8467e-5).abs() < 2e-7,
+            "{}",
+            r.slamming_pressure_mpa
+        );
+    }
+
+    /// Regression (8B19): `ways` is read (per-way load, zero ways fails)
+    /// and the site sea-state limit gates the screen.
+    #[test]
+    fn ways_and_sea_state_are_wired() {
+        let a = analysis(70.0);
+        let r = a.slipway_launch();
+        // 4e6 * 9.81 * cos(3 deg) / 2 ways = 19 594 kN per way.
+        assert!(
+            (r.per_way_load_kn - 19_594.0).abs() < 5.0,
+            "{}",
+            r.per_way_load_kn
+        );
+        let mut four = analysis(70.0);
+        four.launch_method = LaunchMethod::Slipway {
+            slope_deg: 3.0,
+            ways: 4,
+        };
+        assert!((four.slipway_launch().per_way_load_kn - r.per_way_load_kn / 2.0).abs() < 1e-6);
+        let mut none = analysis(70.0);
+        none.launch_method = LaunchMethod::Slipway {
+            slope_deg: 3.0,
+            ways: 0,
+        };
+        assert!(!none.slipway_launch().safe);
+
+        // Site limit 3: sea state 3 launches, 4 does not.
+        assert!(a.slipway_launch_in_sea_state(3).safe);
+        let rough = a.slipway_launch_in_sea_state(4);
+        assert!(!rough.safe);
+        assert!(rough.notes.iter().any(|n| n.contains("sea state 4")));
     }
 
     #[test]
@@ -872,6 +1054,47 @@ mod tests {
         let weight_knm = 2.0 * 4_000_000.0 * 9.81 / 1000.0 * 120.0; // x2: both sides of the way end contribute
         assert!(peak < weight_knm, "{peak} vs bound {weight_knm}");
         assert!(mags.first().unwrap() < &peak);
+    }
+
+    /// Regression (8B13): NaN / infinite inputs fail the screen instead of
+    /// flowing through `<= 0.0` guards.
+    #[test]
+    fn non_finite_inputs_fail_the_screen() {
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut a = analysis(70.0);
+            a.way_length_m = bad;
+            let r = a.slipway_launch();
+            assert!(!r.safe && r.sliding_velocity_ms == 0.0, "{:?}", r.notes);
+            assert!(r.notes.iter().any(|n| n.contains("way length")));
+            assert_eq!(a.dynamic_launch().end, LaunchEnd::Unresolved);
+
+            let mut a = analysis(70.0);
+            a.vessel_weight.mass_kg = bad;
+            assert!(!a.slipway_launch().safe);
+            let mut a = analysis(70.0);
+            a.friction_coefficient = bad;
+            assert!(!a.slipway_launch().safe);
+            let mut a = analysis(70.0);
+            a.launch_method = LaunchMethod::Slipway {
+                slope_deg: bad,
+                ways: 2,
+            };
+            assert!(!a.slipway_launch().safe);
+            assert!(
+                !a.launch_stability(&WeightModel::new(1.0, Vector3::new(0.0, 0.0, 0.0)))
+                    .stable
+            );
+        }
+    }
+
+    /// Regression (8A19): an empty weight model is not "stable".
+    #[test]
+    fn empty_weight_model_is_not_stable() {
+        let a = analysis(70.0);
+        let wm = WeightModel::new(4_000_000.0, tpt_yard_core::Vector3::new(70.0, 0.0, 6.0));
+        let s = a.launch_stability(&wm);
+        assert!(!s.stable, "{:?}", s);
+        assert!(s.notes.iter().any(|n| n.contains("empty")));
     }
 
     #[test]
