@@ -886,6 +886,23 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_non_finite_durations_and_weights() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0] {
+            let mut p = valid_project();
+            p.build_phases[0].activities[0].duration_hours = bad;
+            assert!(p.validate().is_err(), "activity duration {bad}");
+        }
+        for bad in [f64::NAN, f64::INFINITY] {
+            let mut p = valid_project();
+            p.build_phases[0].weight_state.design_kg = bad;
+            assert!(p.validate().is_err(), "design_kg {bad}");
+            let mut p = valid_project();
+            p.build_phases[0].duration_days = bad;
+            assert!(p.validate().is_err(), "duration_days {bad}");
+        }
+    }
+
+    #[test]
     fn validate_rejects_ids_above_2_pow_53() {
         let mut p = valid_project();
         p.id = ProjectId((1u64 << 53) + 1);

@@ -56,6 +56,12 @@ use tpt_yard_core::phase::AssemblyActivity;
 use tpt_yard_core::{Geometry3D, MassProperties, PhaseId, Vector3, VesselProject};
 use tpt_yard_weight::{ItemStatus, WeightError, WeightModel};
 
+/// True when `x` is finite and strictly positive (NaN and +/-inf fail, which
+/// naive `x <= 0.0` guards let through).
+fn finite_positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
 /// How the incomplete structure is supported during construction.
 ///
 /// The twin uses this to verify at every phase that the *partial* structure
@@ -559,6 +565,14 @@ impl DigitalTwin {
         let mut reactions: Vec<(String, f64)> = Vec::new();
         let mut margin = 0.0;
 
+        // NaN/inf compare false against every threshold below and would
+        // otherwise slide through as "passed".
+        if !weight_kg.is_finite() || !(cog.x.is_finite() && cog.y.is_finite() && cog.z.is_finite())
+        {
+            notes.push("non-finite weight or centre of gravity".into());
+            passed = false;
+        }
+
         match &self.support_condition {
             SupportCondition::KeelBlocks { positions } if positions.len() >= 2 => {
                 let mut xs: Vec<f64> = positions.iter().map(|p| p.x).collect();
@@ -566,8 +580,8 @@ impl DigitalTwin {
                 let aft = xs[0];
                 let fore = xs[xs.len() - 1];
                 let span = fore - aft;
-                if span <= 0.0 {
-                    notes.push("degenerate support span".into());
+                if !finite_positive(span) {
+                    notes.push("degenerate or non-finite support span".into());
                     passed = false;
                 } else if weight_kg > 0.0 {
                     // Rigid beam on end supports: reactions from statics.
@@ -612,7 +626,10 @@ impl DigitalTwin {
                     (*fore_poppet_x, *aft_way_x)
                 };
                 let span = fore - aft;
-                if span > 0.0 && weight_kg > 0.0 {
+                if !aft_way_x.is_finite() || !fore_poppet_x.is_finite() {
+                    notes.push("non-finite slipway positions".into());
+                    passed = false;
+                } else if span > 0.0 && weight_kg > 0.0 {
                     margin = (cog.x - aft).min(fore - cog.x) / span;
                     if cog.x < aft || cog.x > fore {
                         passed = false;
@@ -1468,6 +1485,39 @@ mod tests {
         assert!(swap("\"completed\":[", "\"completed\":[1.5,").is_err());
         assert!(swap("\"mass_kg\":", "\"mass_x_kg\":").is_err());
         assert!(swap("\"cog\":[", "\"cog\":[1,2,").is_err());
+    }
+
+    /// 8B13: NaN/inf support geometry or CoG must fail the check, not pass
+    /// through `x <= 0.0` / `x > 0.0` comparisons that are false for NaN.
+    #[test]
+    fn non_finite_support_geometry_fails_check() {
+        let mut twin = twin_on_blocks(2);
+        twin.advance_phase(&ActivityId(1)).unwrap();
+        twin.support_condition = SupportCondition::KeelBlocks {
+            positions: vec![
+                Vector3::new(f64::NAN, -3.0, 0.0),
+                Vector3::new(25.0, 3.0, 0.0),
+            ],
+        };
+        assert!(!twin.structural_check().passed);
+        twin.support_condition = SupportCondition::Slipway {
+            fore_poppet_x: f64::NAN,
+            aft_way_x: 0.0,
+        };
+        assert!(!twin.structural_check().passed);
+        twin.support_condition = SupportCondition::Slipway {
+            fore_poppet_x: f64::INFINITY,
+            aft_way_x: 0.0,
+        };
+        assert!(!twin.structural_check().passed);
+        // Non-finite weight/CoG against valid supports.
+        let twin = twin_on_blocks(2);
+        assert!(
+            !twin
+                .check_supports_for(100.0, Vector3::new(f64::NAN, 0.0, 0.0))
+                .passed
+        );
+        assert!(!twin.check_supports_for(f64::NAN, Vector3::ZERO).passed);
     }
 
     /// 8A16: save/load is lossless (support condition, quality records,

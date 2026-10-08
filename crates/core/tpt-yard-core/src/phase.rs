@@ -606,6 +606,14 @@ pub enum StructuralState {
 }
 
 /// Weight snapshot of a phase: design expectation vs installed reality.
+///
+/// This is the *plan-time* record stored with the project. The digital twin
+/// does not rewrite it as activities complete: as-built weights live in the
+/// twin's `WeightModel` (the single source of truth), which may legitimately
+/// exceed a phase's design weight, whereas [`VesselProject::validate`]
+/// requires `installed_kg <= design_kg` here.
+///
+/// [`VesselProject::validate`]: crate::VesselProject::validate
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct WeightState {
     /// Design weight of everything in this phase, kg.
@@ -623,7 +631,8 @@ pub struct BuildPhase {
     pub name: String,
     /// Activities of this phase, in planned execution order.
     pub activities: Vec<AssemblyActivity>,
-    /// Structural state reached when the phase completes.
+    /// Structural state reached when the phase completes (a plan target; the
+    /// twin does not update it as activities finish).
     pub structural_state: StructuralState,
     /// Weight bookkeeping for the phase.
     pub weight_state: WeightState,
