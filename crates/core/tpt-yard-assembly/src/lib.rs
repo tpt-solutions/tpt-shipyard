@@ -128,6 +128,14 @@ pub enum GraphError {
     CycleDetected(Vec<ActivityId>),
     /// An activity with this id already exists.
     DuplicateActivity(ActivityId),
+    /// The activity's duration is NaN, infinite or negative.
+    InvalidDuration(ActivityId),
+}
+
+/// True when `x` is finite and `>= 0` (NaN and +/-inf fail, which a naive
+/// `x < 0.0` check would let through). Zero-length milestones are valid.
+fn finite_non_negative(x: f64) -> bool {
+    x.is_finite() && x >= 0.0
 }
 
 impl fmt::Display for GraphError {
@@ -148,6 +156,9 @@ impl fmt::Display for GraphError {
                 write!(f, "dependency cycle detected: {}", list.join(" -> "))
             }
             GraphError::DuplicateActivity(a) => write!(f, "duplicate activity {a}"),
+            GraphError::InvalidDuration(a) => {
+                write!(f, "activity {a} has a non-finite or negative duration")
+            }
         }
     }
 }
@@ -187,7 +198,8 @@ impl ActivityGraph {
     ///
     /// # Errors
     ///
-    /// [`GraphError::DuplicateActivity`] if `id` is already in the graph.
+    /// [`GraphError::DuplicateActivity`] if `id` is already in the graph;
+    /// [`GraphError::InvalidDuration`] for a NaN, infinite or negative duration.
     pub fn add_activity(
         &mut self,
         id: ActivityId,
@@ -197,6 +209,9 @@ impl ActivityGraph {
     ) -> Result<(), GraphError> {
         if self.nodes.contains_key(&id) {
             return Err(GraphError::DuplicateActivity(id));
+        }
+        if !finite_non_negative(duration_hours) {
+            return Err(GraphError::InvalidDuration(id));
         }
         self.nodes.insert(
             id,
@@ -210,9 +225,13 @@ impl ActivityGraph {
     ///
     /// # Errors
     ///
-    /// [`GraphError::UnknownDependency`] on the first dangling dependency.
+    /// [`GraphError::UnknownDependency`] on the first dangling dependency,
+    /// [`GraphError::InvalidDuration`] on a non-finite or negative duration.
     pub fn validate(&self) -> Result<(), GraphError> {
         for n in self.nodes.values() {
+            if !finite_non_negative(n.duration_hours) {
+                return Err(GraphError::InvalidDuration(n.id));
+            }
             for d in &n.dependencies {
                 if !self.nodes.contains_key(d) {
                     return Err(GraphError::UnknownDependency {
@@ -563,6 +582,34 @@ mod tests {
             Err(GraphError::UnknownDependency { .. })
         ));
         assert!(g.earliest_finish_times().is_err());
+    }
+
+    /// 8B13: NaN / infinite / negative durations are rejected up front and
+    /// when introduced through mutation (they would poison the CPM pass:
+    /// `fold(0.0, f64::max)` silently drops NaN).
+    #[test]
+    fn non_finite_durations_are_rejected() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0] {
+            let mut g = ActivityGraph::new();
+            assert_eq!(
+                g.add_activity(ActivityId(1), "a", bad, &[]),
+                Err(GraphError::InvalidDuration(ActivityId(1))),
+                "duration {bad}"
+            );
+            assert!(g.is_empty());
+
+            let mut g = sample_graph();
+            g.activity_mut(ActivityId(2)).unwrap().duration_hours = bad;
+            assert_eq!(
+                g.validate(),
+                Err(GraphError::InvalidDuration(ActivityId(2)))
+            );
+            assert!(g.makespan_hours().is_err());
+        }
+        // Zero-duration milestones stay legal.
+        let mut g = ActivityGraph::new();
+        g.add_activity(ActivityId(1), "milestone", 0.0, &[])
+            .unwrap();
     }
 
     #[test]
