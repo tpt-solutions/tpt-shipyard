@@ -274,11 +274,10 @@ impl FrameModel {
             let dx = nb.position.0 - na.position.0;
             let dz = nb.position.1 - na.position.1;
             let l = (dx * dx + dz * dz).sqrt();
-            if l <= 0.0
-                || !e.area_m2.is_finite()
-                || e.area_m2 <= 0.0
-                || !e.inertia_m4.is_finite()
-                || e.inertia_m4 <= 0.0
+            if !crate::finite_positive(l)
+                || !crate::finite_positive(e.area_m2)
+                || !crate::finite_positive(e.inertia_m4)
+                || !crate::finite_positive(e.youngs_modulus_gpa)
             {
                 return Err(FrameError::OutOfRange);
             }

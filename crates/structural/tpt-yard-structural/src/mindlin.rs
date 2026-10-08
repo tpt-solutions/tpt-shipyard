@@ -232,7 +232,7 @@ impl MindlinModel {
             let y0 = ys.iter().cloned().fold(f64::INFINITY, f64::min);
             let y1 = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let (dx, dy) = (x1 - x0, y1 - y0);
-            if dx <= 0.0 || dy <= 0.0 {
+            if !crate::finite_positive(dx) || !crate::finite_positive(dy) {
                 return Err(PlateError::OutOfRange);
             }
             if !(e.thickness_m.is_finite() && e.thickness_m > 0.0)

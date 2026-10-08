@@ -408,6 +408,40 @@ impl ConstructionStructuralSolver {
                 "allowable stress must be finite and positive",
             ));
         }
+        for load in loads {
+            let values: &[f64] = match load {
+                ConstructionLoad::Gravity => &[],
+                ConstructionLoad::Wind {
+                    speed_ms,
+                    direction_deg,
+                    exposed_area_m2,
+                    ..
+                } => &[*speed_ms, *direction_deg, *exposed_area_m2],
+                ConstructionLoad::WindDrag {
+                    speed_ms,
+                    direction_deg,
+                    exposed_area_m2,
+                    ..
+                } => &[*speed_ms, *direction_deg, *exposed_area_m2],
+                ConstructionLoad::CraneLoad {
+                    capacity_kn,
+                    dynamic_factor,
+                    ..
+                } => &[*capacity_kn, *dynamic_factor],
+                ConstructionLoad::Hydrostatic {
+                    pressure_kpa,
+                    area_m2,
+                    ..
+                } => &[*pressure_kpa, *area_m2],
+                ConstructionLoad::WaveSlamming { force_kn, .. }
+                | ConstructionLoad::Docking { force_kn, .. } => &[*force_kn],
+                ConstructionLoad::RoboticArm { force_n, .. } => &[*force_n],
+                ConstructionLoad::WeldingThermal { heat_input_kj_mm } => &[*heat_input_kj_mm],
+            };
+            if values.iter().any(|v| !v.is_finite()) {
+                return Err(StructuralError::InvalidInput("load values must be finite"));
+            }
+        }
         let mut model = self.structure.model_at_phase(phase)?;
         let mut notes = Vec::new();
 
@@ -2009,6 +2043,49 @@ mod review_8a17_tests {
             bar(f64::NAN).analyze_at_phase(PhaseId(1), &[push(100.0)]),
             Err(StructuralError::InvalidInput(_))
         ));
+    }
+
+    /// Regression (8B13): a NaN load value used to flow into the solver.
+    #[test]
+    fn non_finite_load_values_are_rejected() {
+        let solver = ConstructionStructuralSolver::new(gallows(), 355.0);
+        for load in [
+            ConstructionLoad::CraneLoad {
+                capacity_kn: f64::NAN,
+                dynamic_factor: 1.0,
+                node: 2,
+            },
+            ConstructionLoad::Docking {
+                force_kn: f64::INFINITY,
+                node: 2,
+            },
+            ConstructionLoad::Hydrostatic {
+                pressure_kpa: 1.0,
+                area_m2: f64::NAN,
+                node: 2,
+            },
+            ConstructionLoad::Wind {
+                speed_ms: f64::NAN,
+                direction_deg: 0.0,
+                exposed_area_m2: 10.0,
+                application_node: 2,
+            },
+        ] {
+            assert!(
+                matches!(
+                    solver.analyze_at_phase(PhaseId(2), &[load]),
+                    Err(StructuralError::InvalidInput(_))
+                ),
+                "{load:?}"
+            );
+        }
+        // A NaN element area is a model error, not a NaN stress.
+        let mut s = gallows();
+        s.elements[2].area_m2 = f64::NAN;
+        let solver = ConstructionStructuralSolver::new(s, 355.0);
+        assert!(solver
+            .analyze_at_phase(PhaseId(2), &[ConstructionLoad::Gravity])
+            .is_err());
     }
 
     #[test]

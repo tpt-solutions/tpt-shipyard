@@ -47,7 +47,9 @@ impl Element {
 
     /// Self weight of the element, N (0 when density is 0).
     pub fn self_weight_n(&self, a: &Node, b: &Node) -> f64 {
-        if self.density_kg_m3 <= 0.0 {
+        // Zero (or an invalid, NaN/negative density -- rejected by
+        // `TrussModel::solve`) carries no weight.
+        if !crate::finite_positive(self.density_kg_m3) {
             return 0.0;
         }
         let l = a.position.distance(b.position);
@@ -113,6 +115,10 @@ pub enum FemError {
     /// No active elements: nothing to analyse (the phase precedes any
     /// erected steel).
     NoActiveElements,
+    /// A node coordinate, section/material property or load component is
+    /// NaN, infinite or outside its physical range (non-positive area or
+    /// modulus, negative density).
+    InvalidInput,
 }
 
 impl std::fmt::Display for FemError {
@@ -123,6 +129,9 @@ impl std::fmt::Display for FemError {
             }
             FemError::OutOfRange => f.write_str("node or element index out of range"),
             FemError::NoActiveElements => f.write_str("no elements erected at this phase"),
+            FemError::InvalidInput => {
+                f.write_str("non-finite or non-physical node, section, material or load value")
+            }
         }
     }
 }
@@ -158,6 +167,23 @@ impl TrussModel {
             if e.nodes[0] >= n || e.nodes[1] >= n {
                 return Err(FemError::OutOfRange);
             }
+            if !crate::finite_positive(e.area_m2)
+                || !crate::finite_positive(e.youngs_modulus_gpa)
+                || !(e.density_kg_m3.is_finite() && e.density_kg_m3 >= 0.0)
+            {
+                return Err(FemError::InvalidInput);
+            }
+        }
+        if self
+            .nodes
+            .iter()
+            .any(|nd| !nd.position.to_array().iter().all(|c| c.is_finite()))
+            || self
+                .loads
+                .iter()
+                .any(|l| !l.force.to_array().iter().all(|c| c.is_finite()))
+        {
+            return Err(FemError::InvalidInput);
         }
 
         // Condense to participating nodes. Intermediate erection phases
@@ -249,7 +275,7 @@ impl TrussModel {
             let (na, nb) = (condensed.nodes[e.nodes[0]], condensed.nodes[e.nodes[1]]);
             let dx = nb.position - na.position;
             let l = dx.length();
-            if l <= 0.0 {
+            if !crate::finite_positive(l) {
                 return Err(FemError::OutOfRange);
             }
             let dir = dx / l;
@@ -692,6 +718,26 @@ pub fn check_member_buckling(
     compression_n: f64,
 ) -> BucklingCheck {
     let mut notes = Vec::new();
+    let valid = crate::finite_positive(section.area_m2)
+        && crate::finite_positive(section.radius_of_gyration_m)
+        && crate::finite_positive(member_length_m)
+        && crate::finite_positive(material.youngs_modulus_gpa)
+        && crate::finite_positive(material.yield_mpa)
+        && compression_n.is_finite();
+    if !valid {
+        // A NaN or non-physical input must never report a safe member.
+        return BucklingCheck {
+            slenderness_ratio: f64::NAN,
+            euler_critical_stress_mpa: f64::NAN,
+            governing_capacity_mpa: f64::NAN,
+            utilization: f64::NAN,
+            passed: false,
+            notes: vec![
+                "invalid input: section, length, material and demand must be finite and positive"
+                    .into(),
+            ],
+        };
+    }
     let l_eff = fixity.k() * member_length_m.max(1e-6);
     let slenderness = l_eff / section.radius_of_gyration_m.max(1e-6);
     let e_mpa = material.youngs_modulus_gpa * 1000.0;
@@ -1317,6 +1363,79 @@ mod tests {
             t0.elapsed().as_secs() < 30,
             "sparse solve took {:?}",
             t0.elapsed()
+        );
+    }
+
+    /// Regression (8B13): NaN / non-physical model values are an error,
+    /// not a NaN solution (or a silently weightless member).
+    #[test]
+    fn non_finite_model_values_are_rejected() {
+        let base = || TrussModel {
+            nodes: vec![
+                Node {
+                    position: Vector3::ZERO,
+                },
+                Node {
+                    position: Vector3::new(2.0, 0.0, 0.0),
+                },
+            ],
+            elements: vec![Element {
+                nodes: [0, 1],
+                area_m2: 0.01,
+                youngs_modulus_gpa: 210.0,
+                density_kg_m3: 0.0,
+            }],
+            supports: vec![
+                Support::pinned(0),
+                Support {
+                    node: 1,
+                    fix_x: false,
+                    fix_y: true,
+                    fix_z: true,
+                },
+            ],
+            loads: vec![NodalLoad {
+                node: 1,
+                force: Vector3::new(1000.0, 0.0, 0.0),
+            }],
+        };
+        assert!(base().solve().is_ok());
+        let mut m = base();
+        m.elements[0].area_m2 = f64::NAN;
+        assert_eq!(m.solve(), Err(FemError::InvalidInput));
+        let mut m = base();
+        m.elements[0].youngs_modulus_gpa = f64::INFINITY;
+        assert_eq!(m.solve(), Err(FemError::InvalidInput));
+        let mut m = base();
+        m.elements[0].density_kg_m3 = f64::NAN;
+        assert_eq!(m.solve(), Err(FemError::InvalidInput));
+        let mut m = base();
+        m.nodes[1].position = Vector3::new(f64::NAN, 0.0, 0.0);
+        assert_eq!(m.solve(), Err(FemError::InvalidInput));
+        let mut m = base();
+        m.loads[0].force = Vector3::new(f64::NAN, 0.0, 0.0);
+        assert_eq!(m.solve(), Err(FemError::InvalidInput));
+    }
+
+    #[test]
+    fn nan_buckling_inputs_never_pass() {
+        let material = tpt_yard_core::Material::ah36();
+        let ok = MemberSection {
+            area_m2: 0.01,
+            radius_of_gyration_m: 0.05,
+        };
+        assert!(check_member_buckling(&ok, &material, 2.0, EndFixity::PinnedPinned, 1.0).passed);
+        let nan_len = check_member_buckling(&ok, &material, f64::NAN, EndFixity::PinnedPinned, 1.0);
+        assert!(!nan_len.passed && nan_len.utilization.is_nan());
+        let nan_load =
+            check_member_buckling(&ok, &material, 2.0, EndFixity::PinnedPinned, f64::NAN);
+        assert!(!nan_load.passed);
+        let nan_r = MemberSection {
+            radius_of_gyration_m: f64::NAN,
+            ..ok
+        };
+        assert!(
+            !check_member_buckling(&nan_r, &material, 2.0, EndFixity::PinnedPinned, 1.0).passed
         );
     }
 }

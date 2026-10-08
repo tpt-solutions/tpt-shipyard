@@ -347,7 +347,7 @@ pub fn padeye_check(
     out_of_plane_deg: f64,
 ) -> PadeyeCheck {
     let mut notes = Vec::new();
-    let positive = |x: f64| x.is_finite() && x > 0.0;
+    let positive = finite_positive;
     let non_negative = |x: f64| x.is_finite() && x >= 0.0;
     let valid = load_kn.is_finite()
         && daf.is_finite()
@@ -587,7 +587,15 @@ pub fn cog_uncertainty_envelope(
     uncertainty_m: f64,
     sling_angle_deg: f64,
 ) -> f64 {
-    let span = lift_span_m.max(1e-6);
+    // NaN or non-physical weight, span or angle: no envelope exists (NaN,
+    // which fails every comparison downstream, rather than a finite lie).
+    if !finite_positive(total_weight_kn)
+        || !finite_positive(lift_span_m)
+        || !finite_positive(sling_angle_deg)
+    {
+        return f64::NAN;
+    }
+    let span = lift_span_m;
     // The CoG cannot move past a lift point: beyond span/2 the whole load
     // sits on one point (share 1.0), never more.
     let u = if uncertainty_m.is_finite() {
@@ -702,7 +710,7 @@ pub fn pin_bending_check(
     material: &Material,
 ) -> PinCheck {
     let mut notes = Vec::new();
-    let positive = |x: f64| x.is_finite() && x > 0.0;
+    let positive = finite_positive;
     if !(load_kn.is_finite()
         && daf.is_finite()
         && positive(pin_diameter_mm)
@@ -1204,5 +1212,16 @@ mod phase8_tests {
             ..beam
         };
         assert!(!spreader_beam_check(&flat, 100.0, 45.0).safe);
+    }
+
+    /// Regression (8B13): NaN / non-physical envelope inputs give NaN, not
+    /// a finite tension (`f64::max` swallowed the NaN into its 1e-6 floor).
+    #[test]
+    fn envelope_rejects_nan_inputs() {
+        assert!(cog_uncertainty_envelope(f64::NAN, 10.0, 0.5, 45.0).is_nan());
+        assert!(cog_uncertainty_envelope(1000.0, f64::NAN, 0.5, 45.0).is_nan());
+        assert!(cog_uncertainty_envelope(1000.0, 10.0, 0.5, f64::NAN).is_nan());
+        assert!(cog_uncertainty_envelope(1000.0, 0.0, 0.5, 45.0).is_nan());
+        assert!(cog_uncertainty_envelope(1000.0, 10.0, 0.5, 45.0).is_finite());
     }
 }

@@ -307,7 +307,7 @@ impl PlateModel {
             let y1 = ys.iter().cloned().fold(f64::NEG_INFINITY, f64::max);
             let a = x1 - x0;
             let b = y1 - y0;
-            if a <= 0.0 || b <= 0.0 {
+            if !crate::finite_positive(a) || !crate::finite_positive(b) {
                 return Err(PlateError::OutOfRange);
             }
             if !(e.thickness_m.is_finite() && e.thickness_m > 0.0)
