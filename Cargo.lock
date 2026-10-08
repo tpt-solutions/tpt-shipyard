@@ -833,6 +833,7 @@ dependencies = [
  "tpt-yard-facility",
  "tpt-yard-habitat",
  "tpt-yard-hull",
+ "tpt-yard-hydrostatics",
  "tpt-yard-joints",
  "tpt-yard-launch",
  "tpt-yard-logistics",
