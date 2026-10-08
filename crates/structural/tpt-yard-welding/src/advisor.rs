@@ -92,6 +92,14 @@ pub fn preheat_for_target_t8_5(
     ambient_c: f64,
     target_t8_5_s: f64,
 ) -> Option<f64> {
+    if !(crate::finite_positive(q_net_w)
+        && crate::finite_positive(k_w_mk)
+        && crate::finite_positive(v_ms)
+        && crate::finite_positive(target_t8_5_s)
+        && ambient_c.is_finite())
+    {
+        return None;
+    }
     let c = q_net_w / (2.0 * std::f64::consts::PI * k_w_mk * v_ms);
     let t8_5 = |t0: f64| c * (1.0 / (500.0 - t0) - 1.0 / (800.0 - t0));
     // Monotone increasing in T0; already slow enough -> hold the floor.
@@ -155,12 +163,18 @@ pub fn advise(
 ) -> AdvisorReport {
     let mut findings = Vec::new();
     let graville = chemistry.graville_class();
-    let preheat_advice = crate::advise_preheat(chemistry, combined_thickness_mm, low_hydrogen);
-    let min_preheat_c = preheat_advice.recommended_preheat_c;
+    let (min_preheat_c, preheat_rationale) =
+        match crate::advise_preheat(chemistry, combined_thickness_mm, low_hydrogen) {
+            Ok(a) => (a.recommended_preheat_c, a.rationale),
+            Err(e) => {
+                findings.push(format!("preheat screening not possible: {e}"));
+                (f64::NAN, String::new())
+            }
+        };
     if procedure.preheat_temp_c + 1e-9 < min_preheat_c {
         findings.push(format!(
             "preheat {:.0} °C below the screening minimum {:.0} °C ({})",
-            procedure.preheat_temp_c, min_preheat_c, preheat_advice.rationale
+            procedure.preheat_temp_c, min_preheat_c, preheat_rationale
         ));
     }
 

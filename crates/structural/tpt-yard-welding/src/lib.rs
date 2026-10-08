@@ -177,7 +177,12 @@ impl WeldProcedure {
                 .as_f64()
                 .ok_or_else(|| format!("wps field '{k}' must be a number"))
         };
-        let process = match get("process")?.as_str().unwrap_or("") {
+        let text = |k: &str| -> Result<&str, String> {
+            get(k)?
+                .as_str()
+                .ok_or_else(|| format!("wps field '{k}' must be a string"))
+        };
+        let process = match text("process")? {
             "SMAW" => WeldProcess::Smaw,
             "GMAW" => WeldProcess::Gmaw,
             "GTAW" => WeldProcess::Gtaw,
@@ -187,16 +192,29 @@ impl WeldProcedure {
             "LaserWeld" => WeldProcess::LaserWeld,
             other => return Err(format!("unknown weld process '{other}'")),
         };
+        let positive = |k: &str| -> Result<f64, String> {
+            let x = num(k)?;
+            if finite_positive(x) {
+                Ok(x)
+            } else {
+                Err(format!("wps field '{k}' must be finite and > 0"))
+            }
+        };
+        let finite = |k: &str| -> Result<f64, String> {
+            let x = num(k)?;
+            if x.is_finite() {
+                Ok(x)
+            } else {
+                Err(format!("wps field '{k}' must be finite"))
+            }
+        };
         Ok(Self {
             process,
-            heat_input_kj_mm: num("heat_input_kj_mm")?,
-            travel_speed_mm_s: num("travel_speed_mm_s")?,
-            preheat_temp_c: num("preheat_temp_c")?,
-            interpass_temp_c: num("interpass_temp_c")?,
-            filler_metal: get("filler_metal")?
-                .as_str()
-                .unwrap_or_default()
-                .to_string(),
+            heat_input_kj_mm: positive("heat_input_kj_mm")?,
+            travel_speed_mm_s: positive("travel_speed_mm_s")?,
+            preheat_temp_c: finite("preheat_temp_c")?,
+            interpass_temp_c: finite("interpass_temp_c")?,
+            filler_metal: text("filler_metal")?.to_string(),
             sequence: Vec::new(), // passes are loaded by the simulation builder
         })
     }
@@ -229,6 +247,8 @@ pub struct ResidualStressField {
     pub compressive_stress_mpa: f64,
     /// Peak tensile stress at the seam (= material yield), MPa.
     pub peak_tensile_mpa: f64,
+    /// Model notes (e.g. the tension zone was clamped to the panel).
+    pub notes: Vec<String>,
 }
 
 /// Predicted distortion from one weld (or one sequence).
@@ -247,6 +267,12 @@ pub struct DistortionResult {
     pub notes: Vec<String>,
 }
 
+/// True for a finite value strictly greater than zero (NaN and infinities
+/// are rejected, unlike a bare `x <= 0.0` guard).
+pub(crate) fn finite_positive(x: f64) -> bool {
+    x.is_finite() && x > 0.0
+}
+
 /// Errors produced by welding simulations.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WeldingError {
@@ -258,6 +284,12 @@ pub enum WeldingError {
     NegativeDistance,
     /// A candidate sequence is empty.
     EmptySequence,
+    /// Plate thickness must be finite and positive.
+    NonPositivePlateThickness,
+    /// Panel width must be finite and positive.
+    NonPositivePanelWidth,
+    /// Some other input is non-finite or out of range.
+    InvalidInput(&'static str),
 }
 
 impl fmt::Display for WeldingError {
@@ -267,6 +299,13 @@ impl fmt::Display for WeldingError {
             WeldingError::NonPositiveTravelSpeed => f.write_str("travel speed must be > 0"),
             WeldingError::NegativeDistance => f.write_str("distance must be >= 0"),
             WeldingError::EmptySequence => f.write_str("candidate sequence is empty"),
+            WeldingError::NonPositivePlateThickness => {
+                f.write_str("plate thickness must be finite and > 0")
+            }
+            WeldingError::NonPositivePanelWidth => {
+                f.write_str("panel width must be finite and > 0")
+            }
+            WeldingError::InvalidInput(what) => write!(f, "invalid input: {what}"),
         }
     }
 }
@@ -320,7 +359,8 @@ impl WeldingSimulation {
     /// Builder: override the reference panel width, mm.
     #[must_use]
     pub fn with_panel_width_mm(mut self, w: f64) -> Self {
-        self.panel_width_mm = w.max(10.0);
+        // NaN is kept (and rejected by the model) rather than hidden by max().
+        self.panel_width_mm = if w.is_nan() { w } else { w.max(10.0) };
         self
     }
 
@@ -328,8 +368,32 @@ impl WeldingSimulation {
     /// the melting point (clamped to (0, 1]).
     #[must_use]
     pub fn with_mech_response_frac(mut self, frac: f64) -> Self {
-        self.mech_response_frac = frac.clamp(1e-3, 1.0);
+        self.mech_response_frac = if frac.is_nan() {
+            frac
+        } else {
+            frac.clamp(1e-3, 1.0)
+        };
         self
+    }
+
+    /// Checks the geometric/model parameters shared by the stress and
+    /// distortion models.
+    fn validate_model(&self) -> Result<(), WeldingError> {
+        if !finite_positive(self.plate_thickness_mm) {
+            return Err(WeldingError::NonPositivePlateThickness);
+        }
+        if !finite_positive(self.panel_width_mm) {
+            return Err(WeldingError::NonPositivePanelWidth);
+        }
+        if !(finite_positive(self.mech_response_frac) && self.mech_response_frac <= 1.0) {
+            return Err(WeldingError::InvalidInput(
+                "mechanical response fraction must be in (0, 1]",
+            ));
+        }
+        if !self.weld_procedure.preheat_temp_c.is_finite() {
+            return Err(WeldingError::InvalidInput("preheat must be finite"));
+        }
+        Ok(())
     }
 
     /// Total heat input of the whole sequence (or the single procedure pass),
@@ -392,6 +456,9 @@ impl WeldingSimulation {
             return Err(WeldingError::NegativeDistance);
         }
 
+        if !self.weld_procedure.preheat_temp_c.is_finite() {
+            return Err(WeldingError::InvalidInput("preheat must be finite"));
+        }
         let q = self.net_power_w()?;
         let k = self.material.conductivity_w_mk;
         let alpha = self.material.thermal_diffusivity_m2_s();
@@ -400,25 +467,30 @@ impl WeldingSimulation {
                                                                 // point a hair off it so temperatures stay finite.
         let d = (distance_from_weld_mm.max(1e-3)) / 1000.0;
         let t0_c = self.weld_procedure.preheat_temp_c;
+        let temp_at = |t: f64| -> f64 {
+            let xi = -v * t; // source passes at t = 0
+            let r = (xi * xi + d * d).sqrt();
+            t0_c + (q / (2.0 * std::f64::consts::PI * k * r))
+                * (-v * (r + xi) / (2.0 * alpha)).exp()
+        };
 
         // Sample window: the Rosenthal 3D tail decays like 1/R, so the
-        // 800->500 C cooling leg runs for `~Q / (2 pi k · 480 C)` metres of
+        // 800->500 C cooling leg runs for `~Q / (2 pi k * 480 C)` metres of
         // source travel behind the weld (longer for heavy heat input). Start
         // from the local transit time and keep doubling until the whole
         // cooling leg fits inside the window (or the extension cap trips).
         let base_span = (20.0 * d / v).max(1.0 / v);
         let leg_limit = (q / (2.0 * std::f64::consts::PI * k * 480.0) / v) * 1.5;
-        let n = 400;
+        // Samples are quadratically clustered around the transit (t = 0)
+        // where the field changes fastest, so a wide window does not starve
+        // the peak of resolution.
+        let half = 200_i32;
         let sample = |t_span: f64| -> Vec<(f64, f64)> {
-            (0..=n)
+            (-half..=half)
                 .map(|i| {
-                    let t = -t_span + 2.0 * t_span * i as f64 / n as f64;
-                    let xi = -v * t; // source passes at t = 0
-                    let r = (xi * xi + d * d).sqrt();
-                    let temperature = t0_c
-                        + (q / (2.0 * std::f64::consts::PI * k * r))
-                            * (-v * (r + xi) / (2.0 * alpha)).exp();
-                    (t, temperature)
+                    let u = f64::from(i) / f64::from(half);
+                    let t = t_span * u * u.abs();
+                    (t, temp_at(t))
                 })
                 .collect()
         };
@@ -434,11 +506,35 @@ impl WeldingSimulation {
             t_span *= 2.0;
             samples = sample(t_span);
         }
-        let peak = samples.iter().map(|s| s.1).fold(f64::MIN, f64::max);
 
-        // t8/5 from the samples (cooling branch).
-        let t8_5 = crossing_time_after(&samples, 800.0)
-            .zip(crossing_time_after(&samples, 500.0))
+        // Peak: refine the best sample by a golden-section search between
+        // its neighbours (the field is unimodal in t).
+        let peak_idx = samples
+            .iter()
+            .enumerate()
+            .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
+            .map_or(0, |(i, _)| i);
+        let mut peak = samples[peak_idx].1;
+        if peak_idx > 0 && peak_idx + 1 < samples.len() {
+            let (mut lo, mut hi) = (samples[peak_idx - 1].0, samples[peak_idx + 1].0);
+            let inv_phi = 0.618_033_988_749_894_9;
+            for _ in 0..80 {
+                let m1 = hi - inv_phi * (hi - lo);
+                let m2 = lo + inv_phi * (hi - lo);
+                if temp_at(m1) < temp_at(m2) {
+                    lo = m1;
+                } else {
+                    hi = m2;
+                }
+            }
+            peak = peak.max(temp_at(0.5 * (lo + hi)));
+        }
+
+        // t8/5: bracket each crossing on the cooling branch, then bisect on
+        // the analytic field so heavy heat input is not limited by the
+        // sample spacing.
+        let t8_5 = crossing_time_after(&samples, 800.0, &temp_at)
+            .zip(crossing_time_after(&samples, 500.0, &temp_at))
             .map(|(t8, t5)| t5 - t8)
             .filter(|dt| *dt > 0.0);
 
@@ -487,23 +583,38 @@ impl WeldingSimulation {
     ///
     /// [`WeldingError::NonPositiveHeatInput`] when there is no heat.
     pub fn residual_stress(&self) -> Result<ResidualStressField, WeldingError> {
-        if self.weld_procedure.heat_input_kj_mm <= 0.0 {
+        if !finite_positive(self.weld_procedure.heat_input_kj_mm) {
             return Err(WeldingError::NonPositiveHeatInput);
         }
+        self.validate_model()?;
         let t_mech_k = self.mechanical_response_temp_k();
-        let b_mm = self.isotherm_half_width_mm(t_mech_k);
+        let mut b_mm = self.isotherm_half_width_mm(t_mech_k);
+        let mut notes = Vec::new();
 
         let sigma_y = self.material.yield_mpa;
-        // Profile: σ(y) = σy·(1 − (y/b)²) for |y| ≤ b; uniform compression
-        // outside balancing the tension force (parabola mean = 2/3 σy).
-        let tension_force = sigma_y * (2.0 / 3.0) * (2.0 * b_mm);
         let panel = self.panel_width_mm;
-        let comp = -(tension_force / (panel - 2.0 * b_mm).max(1.0));
+        // Force balance: tension (2/3 sigma_y * 2b) = compression
+        // (|comp| * (panel - 2b)). Compression cannot exceed yield, which
+        // happens at b = 0.3 * panel; a wider tension zone is clamped there
+        // (beyond it the whole panel would be yielding).
+        let b_max = 0.3 * panel;
+        if b_mm > b_max {
+            notes.push(format!(
+                "tension half-width {b_mm:.1} mm exceeds the panel limit {b_max:.1} mm \
+                 (balancing compression would exceed yield): clamped"
+            ));
+            b_mm = b_max;
+        }
+        // Profile: sigma(y) = sigma_y (1 - (y/b)^2) for |y| <= b; uniform
+        // compression outside balancing the tension force (parabola mean =
+        // 2/3 sigma_y).
+        let tension_force = sigma_y * (2.0 / 3.0) * (2.0 * b_mm);
+        let comp = -(tension_force / (panel - 2.0 * b_mm));
 
         let mut profile = Vec::with_capacity(81);
         let half = panel / 2.0;
         for i in 0..=80 {
-            let y = -half + panel * i as f64 / 80.0;
+            let y = -half + panel * f64::from(i) / 80.0;
             let s = if y.abs() <= b_mm {
                 sigma_y * (1.0 - (y / b_mm).powi(2))
             } else {
@@ -516,6 +627,7 @@ impl WeldingSimulation {
             tension_half_width_mm: b_mm,
             compressive_stress_mpa: comp,
             peak_tensile_mpa: sigma_y,
+            notes,
         })
     }
 
@@ -536,13 +648,33 @@ impl WeldingSimulation {
     /// - **Bowing** — longitudinal shrinkage acting at mid-thickness of the
     ///   2 m reference panel.
     ///
+    /// The heat used is [`WeldingSimulation::total_heat_input_kj_mm`] (the
+    /// procedure heat, or the sum over its sequence), which is also what is
+    /// validated. Deposited area is the whole joint once: a sequence's
+    /// passes share it (pass area proportional to pass heat), so the
+    /// area-driven terms do not multiply with the pass count.
+    ///
     /// # Errors
     ///
-    /// [`WeldingError::NonPositiveHeatInput`] when there is no heat.
+    /// [`WeldingError::NonPositiveHeatInput`] for missing/NaN heat,
+    /// [`WeldingError::NonPositivePlateThickness`] /
+    /// [`WeldingError::NonPositivePanelWidth`] for degenerate geometry.
     pub fn distortion(&self) -> Result<DistortionResult, WeldingError> {
-        if self.total_heat_input_kj_mm() <= 0.0 {
+        // Heat is the whole procedure's: the single pass, or the sum of the
+        // sequence's passes (each must be finite and positive).
+        let heat_kj_mm = self.total_heat_input_kj_mm();
+        let heat_ok = if self.weld_procedure.sequence.is_empty() {
+            finite_positive(heat_kj_mm)
+        } else {
+            self.weld_procedure
+                .sequence
+                .iter()
+                .all(|p| finite_positive(p.heat_input_kj_mm))
+        };
+        if !heat_ok {
             return Err(WeldingError::NonPositiveHeatInput);
         }
+        self.validate_model()?;
         let t0_k = self.weld_procedure.preheat_temp_c + 273.15;
         let t_mech_k = self.mechanical_response_temp_k();
         let d_t = t_mech_k - t0_k;
@@ -550,7 +682,7 @@ impl WeldingSimulation {
 
         // Transverse: net heat per metre of seam (J/m); t in m.
         let eta = self.weld_procedure.process.efficiency();
-        let q_per_m = eta * self.weld_procedure.heat_input_kj_mm * 1e6; // kJ/mm -> net J/m
+        let q_per_m = eta * heat_kj_mm * 1e6; // kJ/mm -> net J/m
         let t_m = self.plate_thickness_mm / 1000.0;
         let transverse_m = 0.5 * alpha * q_per_m
             / (self.material.density_kg_m3 * self.material.specific_heat_j_kg_k * t_m);
@@ -631,44 +763,29 @@ impl WeldingSimulation {
 
     /// Distortion including every pass of the procedure's sequence.
     ///
-    /// Superposition model: each pass adds its own heat and its own weld
-    /// area. Transverse shrinkage is linear in heat, so it scales with the
-    /// total-to-base *heat* ratio; longitudinal shrinkage and angular
-    /// distortion scale with the number of deposited weld areas (pass
-    /// count), not with the heat ratio — the previous version scaled every
-    /// term by the heat ratio, which double-counted the base pass's heat in
-    /// the non-linear terms.
+    /// Superposition model: transverse shrinkage is linear in the total
+    /// heat. Each pass deposits a share of the joint's weld area
+    /// proportional to its heat input (fixed travel speed), and the
+    /// shares sum to the full joint area, so the longitudinal shrinkage,
+    /// angular distortion and bowing equal the full-joint values once —
+    /// not the full-joint area multiplied by the pass count, which
+    /// over-predicted by the number of passes. (Real multi-pass joints
+    /// accumulate somewhat less angular change per pass because of
+    /// restraint; this model does not claim to capture that.)
     ///
     /// # Errors
     ///
-    /// [`WeldingError::NonPositiveHeatInput`] when the sequence has no heat.
+    /// As [`WeldingSimulation::distortion`].
     pub fn distortion_of_sequence(&self) -> Result<DistortionResult, WeldingError> {
-        let base = self.distortion()?;
-        if self.weld_procedure.sequence.is_empty() {
-            return Ok(base);
+        let mut result = self.distortion()?;
+        if !self.weld_procedure.sequence.is_empty() {
+            let n = self.weld_procedure.sequence.len();
+            let total_heat = self.total_heat_input_kj_mm();
+            result.notes.push(format!(
+                "{n} passes, {total_heat:.1} kJ/mm total (transverse scales with heat; pass areas share the joint area once)"
+            ));
         }
-        let n = self.weld_procedure.sequence.len() as f64;
-        let base_heat = self.weld_procedure.heat_input_kj_mm.max(1e-9);
-        let total_heat: f64 = self
-            .weld_procedure
-            .sequence
-            .iter()
-            .map(|p| p.heat_input_kj_mm)
-            .sum();
-        let heat_scale = total_heat / base_heat;
-        Ok(DistortionResult {
-            transverse_shrinkage_mm: base.transverse_shrinkage_mm * heat_scale,
-            longitudinal_shrinkage_mm: base.longitudinal_shrinkage_mm * n,
-            angular_distortion_deg: base.angular_distortion_deg * n,
-            bowing_mm: base.bowing_mm * n,
-            notes: base
-                .notes
-                .into_iter()
-                .chain(std::iter::once(format!(
-                    "{n:.0} passes, {total_heat:.1} kJ/mm total (transverse scales with heat, shrinkage/rotation with deposited area)"
-                )))
-                .collect(),
-        })
+        Ok(result)
     }
 
     /// Plate-regime check for the 3-D point-source model.
@@ -684,9 +801,10 @@ impl WeldingSimulation {
     /// [`WeldingError::NonPositiveHeatInput`] when there is no heat.
     pub fn thin_plate_warning(&self) -> Result<Option<String>, WeldingError> {
         let h = self.weld_procedure.heat_input_kj_mm;
-        if h <= 0.0 || !h.is_finite() {
+        if !finite_positive(h) {
             return Err(WeldingError::NonPositiveHeatInput);
         }
+        self.validate_model()?;
         let t_melt_k = self.material.melting_point_c + 273.15;
         let melt_isotherm_mm = self.isotherm_half_width_mm(t_melt_k);
         if melt_isotherm_mm >= self.plate_thickness_mm {
@@ -758,18 +876,32 @@ impl WeldingSimulation {
     }
 }
 
-/// First time (s) after the peak where the temperature drops below `temp_c`.
-fn crossing_time_after(samples: &[(f64, f64)], temp_c: f64) -> Option<f64> {
+/// First time (s) after the peak where the temperature drops below
+/// `temp_c`: bracketed on the samples, then refined by bisection on the
+/// analytic `temp_at` (monotone decreasing after the peak).
+fn crossing_time_after(
+    samples: &[(f64, f64)],
+    temp_c: f64,
+    temp_at: &dyn Fn(f64) -> f64,
+) -> Option<f64> {
     let peak_idx = samples
         .iter()
         .enumerate()
-        .max_by(|(_, a), (_, b)| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        .max_by(|(_, a), (_, b)| a.1.total_cmp(&b.1))
         .map(|(i, _)| i)?;
     for w in samples[peak_idx..].windows(2) {
         let (t0, t1) = (w[0].1, w[1].1);
         if t0 >= temp_c && t1 < temp_c {
-            let frac = (t0 - temp_c) / (t0 - t1).max(f64::MIN_POSITIVE);
-            return Some(w[0].0 + frac * (w[1].0 - w[0].0));
+            let (mut lo, mut hi) = (w[0].0, w[1].0);
+            for _ in 0..100 {
+                let mid = 0.5 * (lo + hi);
+                if temp_at(mid) >= temp_c {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Some(0.5 * (lo + hi));
         }
     }
     None
@@ -851,12 +983,26 @@ pub struct PreheatAdvice {
 /// modelled here by `low_hydrogen = false`) moves one row up: hydrogen
 /// cracking risk rises with diffusible hydrogen, so the table's next-higher
 /// CEV band applies.
+///
+/// # Errors
+///
+/// [`WeldingError::InvalidInput`] for a NaN, infinite or non-positive
+/// thickness, or a non-finite carbon equivalent (these used to fall into the
+/// 200 C band).
 pub fn advise_preheat(
     chemistry: &SteelChemistry,
     thickness_mm: f64,
     low_hydrogen: bool,
-) -> PreheatAdvice {
+) -> Result<PreheatAdvice, WeldingError> {
+    if !finite_positive(thickness_mm) {
+        return Err(WeldingError::InvalidInput(
+            "thickness must be finite and > 0",
+        ));
+    }
     let ce = chemistry.carbon_equivalent_iiw();
+    if !ce.is_finite() {
+        return Err(WeldingError::InvalidInput("chemistry must be finite"));
+    }
     // Table row: 0 = <0.39, 1 = 0.39-0.44, 2 = 0.44-0.49, 3 = >=0.49.
     let mut row = if ce < 0.39 {
         0
@@ -888,24 +1034,31 @@ pub fn advise_preheat(
         [150.0, 150.0, 200.0, 200.0, 200.0, 200.0],
     ];
     rationale.push_str(&format!(", t {thickness_mm:.0} mm -> SEW 088-style band"));
-    PreheatAdvice {
+    Ok(PreheatAdvice {
         carbon_equivalent: ce,
         recommended_preheat_c: TABLE[row][col],
         rationale,
         procedure_adequate: None,
-    }
+    })
 }
 
 /// Checks a qualified WPS against the preheat recommendation for its
 /// material and joint: `Some(false)` when the procedure's preheat is below
 /// the recommendation, `Some(true)` when it meets it.
+///
+/// # Errors
+///
+/// As [`advise_preheat`], plus a non-finite WPS preheat.
 pub fn check_wps_preheat(
     chemistry: &SteelChemistry,
     procedure: &WeldProcedure,
     thickness_mm: f64,
     low_hydrogen: bool,
-) -> PreheatAdvice {
-    let mut advice = advise_preheat(chemistry, thickness_mm, low_hydrogen);
+) -> Result<PreheatAdvice, WeldingError> {
+    if !procedure.preheat_temp_c.is_finite() {
+        return Err(WeldingError::InvalidInput("preheat must be finite"));
+    }
+    let mut advice = advise_preheat(chemistry, thickness_mm, low_hydrogen)?;
     let adequate = procedure.preheat_temp_c + 1e-9 >= advice.recommended_preheat_c;
     advice.procedure_adequate = Some(adequate);
     if !adequate {
@@ -919,7 +1072,7 @@ pub fn check_wps_preheat(
             procedure.preheat_temp_c
         ));
     }
-    advice
+    Ok(advice)
 }
 
 #[cfg(test)]
@@ -1026,19 +1179,30 @@ mod tests {
         let mild = SteelChemistry::ah36_like(); // CEV ~ 0.405
                                                 // 12 mm, low hydrogen: row 1 (0.39-0.44), col 1 -> 100 C.
         assert_eq!(
-            advise_preheat(&mild, 12.0, true).recommended_preheat_c,
+            advise_preheat(&mild, 12.0, true)
+                .unwrap()
+                .recommended_preheat_c,
             100.0
         );
         // 8 mm: col 0 -> 20 C (no preheat).
-        assert_eq!(advise_preheat(&mild, 8.0, true).recommended_preheat_c, 20.0);
+        assert_eq!(
+            advise_preheat(&mild, 8.0, true)
+                .unwrap()
+                .recommended_preheat_c,
+            20.0
+        );
         // 35 mm: col 3 -> 100 C.
         assert_eq!(
-            advise_preheat(&mild, 35.0, true).recommended_preheat_c,
+            advise_preheat(&mild, 35.0, true)
+                .unwrap()
+                .recommended_preheat_c,
             100.0
         );
         // Non-low-hydrogen: bumped to row 2 -> 150 C at 35 mm.
         assert_eq!(
-            advise_preheat(&mild, 35.0, false).recommended_preheat_c,
+            advise_preheat(&mild, 35.0, false)
+                .unwrap()
+                .recommended_preheat_c,
             150.0
         );
         // A hot heat (CEV >= 0.49): top row everywhere.
@@ -1058,11 +1222,15 @@ mod tests {
             hot.carbon_equivalent_iiw()
         );
         assert_eq!(
-            advise_preheat(&hot, 12.0, true).recommended_preheat_c,
+            advise_preheat(&hot, 12.0, true)
+                .unwrap()
+                .recommended_preheat_c,
             150.0
         );
         assert_eq!(
-            advise_preheat(&hot, 45.0, true).recommended_preheat_c,
+            advise_preheat(&hot, 45.0, true)
+                .unwrap()
+                .recommended_preheat_c,
             200.0
         );
     }
@@ -1074,7 +1242,7 @@ mod tests {
         let chem = SteelChemistry::ah36_like();
         let mut procedure = saw_procedure(12.0, 12.0).weld_procedure;
         procedure.preheat_temp_c = 20.0;
-        let advice = check_wps_preheat(&chem, &procedure, 12.0, true);
+        let advice = check_wps_preheat(&chem, &procedure, 12.0, true).unwrap();
         assert_eq!(
             advice.procedure_adequate,
             Some(false),
@@ -1082,7 +1250,7 @@ mod tests {
             advice.rationale
         );
         procedure.preheat_temp_c = 100.0;
-        let advice = check_wps_preheat(&chem, &procedure, 12.0, true);
+        let advice = check_wps_preheat(&chem, &procedure, 12.0, true).unwrap();
         assert_eq!(advice.procedure_adequate, Some(true));
     }
 
@@ -1162,10 +1330,10 @@ mod tests {
         assert!(
             (multi.transverse_shrinkage_mm - single.transverse_shrinkage_mm * 3.0).abs() < 1e-9
         );
-        // Equal heats: area-driven terms also scale by pass count.
-        assert!(
-            (multi.longitudinal_shrinkage_mm - single.longitudinal_shrinkage_mm * 3.0).abs() < 1e-9
-        );
+        // Pass areas share the joint area once: area-driven terms do NOT
+        // scale with the pass count.
+        assert!((multi.longitudinal_shrinkage_mm - single.longitudinal_shrinkage_mm).abs() < 1e-9);
+        assert!((multi.angular_distortion_deg - single.angular_distortion_deg).abs() < 1e-9);
     }
 
     /// Regression (review 7B): the shrinkage/rotation terms scale with the
@@ -1194,10 +1362,10 @@ mod tests {
             d1.transverse_shrinkage_mm,
             d2.transverse_shrinkage_mm
         );
-        // Two weld areas deposited: double the rotation, not equal.
+        // Two half-area passes deposit the same total area: equal rotation.
         assert!(
-            (d2.angular_distortion_deg - 2.0 * d1.angular_distortion_deg).abs() < 1e-9,
-            "two passes at the same total heat must rotate twice: {} vs {}",
+            (d2.angular_distortion_deg - d1.angular_distortion_deg).abs() < 1e-9,
+            "two half-area passes at the same total heat must rotate equally: {} vs {}",
             d2.angular_distortion_deg,
             d1.angular_distortion_deg
         );
@@ -1223,6 +1391,114 @@ mod tests {
             field.tension_half_width_mm < thick.residual_stress().unwrap().tension_half_width_mm,
             "a higher response fraction narrows the tension zone"
         );
+    }
+
+    /// Closed-form Rykalin 3-D t8/5 for the sim's procedure, s.
+    fn rykalin_t85(sim: &WeldingSimulation) -> f64 {
+        let q = sim.net_power_w().unwrap();
+        let k = sim.material.conductivity_w_mk;
+        let v = sim.weld_procedure.travel_speed_mm_s / 1000.0;
+        let t0 = sim.weld_procedure.preheat_temp_c;
+        q / (2.0 * std::f64::consts::PI * k * v) * (1.0 / (500.0 - t0) - 1.0 / (800.0 - t0))
+    }
+
+    /// Regression (8A21): t8/5 stays within 1 % of the closed form for
+    /// light, golden and very heavy heat input (the fixed 400-sample
+    /// window used to collapse the resolution).
+    #[test]
+    fn t85_matches_rykalin_within_one_percent() {
+        for heat in [3.0, 12.0, 60.0, 300.0] {
+            let sim = saw_procedure(heat, 12.0);
+            let got = sim.thermal_cycle(8.0).unwrap().t8_5_s.expect("t8/5");
+            let want = rykalin_t85(&sim);
+            assert!(
+                ((got - want) / want).abs() < 0.01,
+                "heat {heat}: t8/5 {got} vs closed form {want}"
+            );
+        }
+    }
+
+    /// Regression (8A21): the residual compression can never exceed yield
+    /// and a tension zone wider than the panel is clamped and noted.
+    #[test]
+    fn residual_stress_is_bounded_for_narrow_panels() {
+        let sim = saw_procedure(60.0, 12.0).with_panel_width_mm(40.0);
+        let f = sim.residual_stress().unwrap();
+        let y = Material::ah36().yield_mpa;
+        assert!(f.compressive_stress_mpa >= -y - 1e-9, "{f:?}");
+        assert!(f.tension_half_width_mm <= 0.3 * 40.0 + 1e-9);
+        assert!(!f.notes.is_empty());
+        // Force balance holds after the clamp.
+        let b = f.tension_half_width_mm;
+        let tension = y * (2.0 / 3.0) * 2.0 * b;
+        let comp = -f.compressive_stress_mpa * (40.0 - 2.0 * b);
+        assert!((tension - comp).abs() < 1e-6 * tension.max(1.0));
+    }
+
+    #[test]
+    fn degenerate_geometry_is_an_error() {
+        let mut sim = saw_procedure(12.0, 12.0);
+        sim.plate_thickness_mm = 0.0;
+        assert!(sim.distortion().is_err());
+        assert!(sim.residual_stress().is_err());
+        let mut sim = saw_procedure(12.0, 12.0);
+        sim.panel_width_mm = 0.0;
+        assert!(sim.distortion().is_err());
+        assert!(sim.residual_stress().is_err());
+        let mut sim = saw_procedure(12.0, 12.0);
+        sim.panel_width_mm = f64::NAN;
+        assert!(sim.distortion().is_err());
+        assert!(sim.residual_stress().is_err());
+        let sim = saw_procedure(12.0, 12.0).with_panel_width_mm(f64::NAN);
+        assert!(sim.residual_stress().is_err());
+    }
+
+    #[test]
+    fn nan_inputs_are_rejected() {
+        let mut sim = saw_procedure(12.0, 12.0);
+        sim.weld_procedure.heat_input_kj_mm = f64::NAN;
+        assert!(sim.residual_stress().is_err());
+        assert!(sim.distortion().is_err());
+        assert!(sim.thermal_cycle(5.0).is_err());
+        let mut sim = saw_procedure(12.0, 12.0);
+        sim.weld_procedure.preheat_temp_c = f64::NAN;
+        assert!(sim.thermal_cycle(5.0).is_err());
+        let mut sim = saw_procedure(12.0, 12.0);
+        sim.mech_response_frac = f64::NAN;
+        assert!(sim.distortion().is_err());
+        // Sequence with a NaN pass.
+        let mut sim = saw_procedure(12.0, 12.0);
+        sim.weld_procedure.sequence = vec![WeldPass {
+            id: 1,
+            heat_input_kj_mm: f64::NAN,
+            direction: WeldDirection::Forward,
+            start_mm: Vector3::ZERO,
+            end_mm: Vector3::new(1000.0, 0.0, 0.0),
+        }];
+        assert!(sim.distortion_of_sequence().is_err());
+        // Preheat advice.
+        let chem = SteelChemistry::ah36_like();
+        assert!(advise_preheat(&chem, f64::NAN, true).is_err());
+        assert!(advise_preheat(&chem, -3.0, true).is_err());
+        assert!(advise_preheat(&chem, f64::INFINITY, true).is_err());
+        assert!(preheat_for_target_t8_5(f64::NAN, 50.0, 0.008, 20.0, 10.0).is_none());
+    }
+
+    #[test]
+    fn from_json_rejects_wrong_types() {
+        use tpt_yard_core::json::Value;
+        let good = r#"{"process":"SAW","heat_input_kj_mm":12,"travel_speed_mm_s":8,
+            "preheat_temp_c":20,"interpass_temp_c":150,"filler_metal":"S2Si2"}"#;
+        assert!(WeldProcedure::from_json(&Value::parse(good).unwrap()).is_ok());
+        for bad in [
+            good.replace("\"SAW\"", "7"),
+            good.replace("\"S2Si2\"", "12"),
+            good.replace("\"heat_input_kj_mm\":12", "\"heat_input_kj_mm\":\"12\""),
+            good.replace("\"heat_input_kj_mm\":12", "\"heat_input_kj_mm\":-1"),
+        ] {
+            let e = WeldProcedure::from_json(&Value::parse(&bad).unwrap());
+            assert!(e.is_err(), "{bad} -> {e:?}");
+        }
     }
 
     #[test]
