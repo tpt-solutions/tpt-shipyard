@@ -52,6 +52,8 @@ pub use tpt_yard_drydock;
 #[cfg(feature = "sea")]
 pub use tpt_yard_hull;
 #[cfg(feature = "sea")]
+pub use tpt_yard_hydrostatics;
+#[cfg(feature = "sea")]
 pub use tpt_yard_launch;
 #[cfg(feature = "sea")]
 pub use tpt_yard_outfitting;
@@ -152,5 +154,20 @@ mod tests {
         if cfg!(feature = "wasm") {
             panic!("wasm is opt-in, not a default feature");
         }
+    }
+
+    /// The hydrostatics and stability crate is reachable through the
+    /// facade under the `sea` feature (Phase 8 review 8B16).
+    #[cfg(feature = "sea")]
+    #[test]
+    fn hydrostatics_is_reexported_under_sea() {
+        let hull = crate::tpt_yard_hydrostatics::HullForm {
+            loa_m: 100.0,
+            boa_m: 16.0,
+            cb: 0.7,
+            cwp: 0.8,
+        };
+        let h = hull.hydrostatics(5.0);
+        assert!(h.displacement_t.is_finite() && h.displacement_t > 0.0);
     }
 }

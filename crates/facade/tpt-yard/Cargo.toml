@@ -13,9 +13,10 @@ authors.workspace = true
 
 [features]
 default = ["sea", "space", "planning"]
-## Sea-surface shipyard: hull blocks, lifting, drydock, launch, outfitting, sea trials.
+## Sea-surface shipyard: hull, hydrostatics and stability, blocks, lifting, drydock, launch, outfitting, sea trials.
 sea = [
     "dep:tpt-yard-hull",
+    "dep:tpt-yard-hydrostatics",
     "dep:tpt-yard-blocks",
     "dep:tpt-yard-drydock",
     "dep:tpt-yard-launch",
@@ -58,6 +59,7 @@ tpt-yard-process-link = { workspace = true }
 tpt-yard-earth-link = { workspace = true }
 # Feature-gated layers.
 tpt-yard-hull = { workspace = true, optional = true }
+tpt-yard-hydrostatics = { workspace = true, optional = true }
 tpt-yard-blocks = { workspace = true, optional = true }
 tpt-yard-drydock = { workspace = true, optional = true }
 tpt-yard-launch = { workspace = true, optional = true }
