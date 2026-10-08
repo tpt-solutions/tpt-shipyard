@@ -55,20 +55,19 @@ fn demo_project_json() -> String {
 
 #[wasm_bindgen_test]
 fn twin_loads_advances_and_reports_in_browser() {
-    use tpt_yard_wasm::WasmDigitalTwin;
+    use tpt_yard_wasm::{AdvanceResult, WasmDigitalTwin};
 
     let mut twin = WasmDigitalTwin::new(&demo_project_json()).expect("demo project loads");
     assert_eq!(twin.completed_count(), 0);
 
     // Dependency-gated advance: block 1 first, then block 2.
-    assert!(twin.advance_next());
+    assert_eq!(twin.advance_next(), AdvanceResult::Advanced);
     assert_eq!(twin.completed_count(), 1);
-    assert!(twin.advance_next());
+    assert_eq!(twin.advance_next(), AdvanceResult::Advanced);
     assert_eq!(twin.completed_count(), 2);
-    // advance_next reports *soundness*, not "did advance": with the plan
-    // exhausted it still returns true (nothing left, structure sound) and
-    // the completed count stays put.
-    assert!(twin.advance_next());
+    // With the plan exhausted advance_next reports Complete and the
+    // completed count stays put.
+    assert_eq!(twin.advance_next(), AdvanceResult::Complete);
     assert_eq!(twin.completed_count(), 2);
 
     // The weight report is well-formed JSON; the constructor distributes
