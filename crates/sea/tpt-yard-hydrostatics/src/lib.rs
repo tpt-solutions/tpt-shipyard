@@ -478,57 +478,105 @@ impl HullForm {
         } else {
             f64::NAN
         };
-        let n = n_stations.max(2);
-        let ds = self.loa_m / n as f64;
-
-        let total_weight_t: f64 = items.iter().map(|i| i.mass_t).sum();
-        let buoy_per_m_t = total_weight_t / self.loa_m; // t/m, equilibrium
-
-        // Weight distribution: spread each item over +-ds/2 around it.
-        let mut weight_t = vec![0.0; n];
-        for item in items {
-            let w_per_m = item.mass_t / ds;
-            let idx = (item.x_m / ds).floor() as usize;
-            let frac = item.x_m / ds - idx as f64;
-            // Triangular (linear) split onto the neighbouring stations.
-            let i0 = idx.min(n - 1);
-            let i1 = (idx + 1).min(n - 1);
-            weight_t[i0] += w_per_m * (1.0 - frac);
-            weight_t[i1] += w_per_m * frac;
+        if items
+            .iter()
+            .any(|i| !i.x_m.is_finite() || !i.mass_t.is_finite())
+            || !(self.loa_m.is_finite() && self.loa_m > 0.0)
+        {
+            // A NaN weight or position must not produce a passing check.
+            return HullGirderResult {
+                swbm_tm: Vec::new(),
+                swsf_t: Vec::new(),
+                peak_swbm_tm: f64::NAN,
+                peak_station: 0,
+                allowable_tm: f64::NAN,
+                utilization: f64::NAN,
+                passed: false,
+                peak_sign: 1.0,
+            };
         }
+        let n = n_stations.clamp(2, 100_000);
+        let l = self.loa_m;
+        let ds = l / n as f64;
 
-        // Load curve q(x) = buoyancy - weight (positive = net upward).
-        let load: Vec<f64> = (0..n).map(|i| buoy_per_m_t - weight_t[i]).collect();
+        // Exact statics of lumped weights on uniform buoyancy (no lumping
+        // onto stations, so a point mass at midship gives exactly M L / 8):
+        // with q = W / L and the items sorted by position,
+        //   V(x) = q x - sum_{x_j <= x} m_j
+        //   M(x) = q x^2 / 2 - sum_{x_j <= x} m_j (x - x_j).
+        // An item outside the hull sits at the nearest end; the residual
+        // end moment (an LCG away from midship) is trimmed out linearly so
+        // both ends are free, as before.
+        let mut sorted: Vec<(f64, f64)> = items
+            .iter()
+            .map(|i| (i.x_m.clamp(0.0, l), i.mass_t))
+            .collect();
+        sorted.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let total_weight_t: f64 = sorted.iter().map(|i| i.1).sum();
+        let q = total_weight_t / l; // t/m, equilibrium buoyancy
+        let shear_at = |x: f64| {
+            q * x
+                - sorted
+                    .iter()
+                    .take_while(|i| i.0 <= x)
+                    .map(|i| i.1)
+                    .sum::<f64>()
+        };
+        let moment_at = |x: f64| {
+            q * x * x / 2.0
+                - sorted
+                    .iter()
+                    .take_while(|i| i.0 <= x)
+                    .map(|i| i.1 * (x - i.0))
+                    .sum::<f64>()
+        };
+        let end_moment = moment_at(l);
+        let end_shear = shear_at(l);
+        let trimmed_moment = |x: f64| moment_at(x) - end_moment * x / l;
+        let mut swsf: Vec<f64> = (0..=n)
+            .map(|i| {
+                let x = i as f64 * ds;
+                // Just after an item at x the shear has jumped.
+                shear_at(x) - end_shear * x / l
+            })
+            .collect();
+        // The free end carries no shear (an item sitting exactly on the end
+        // node jumps the shear just inside the hull, not at the end).
+        swsf[0] = 0.0;
+        let swbm: Vec<f64> = (0..=n).map(|i| trimmed_moment(i as f64 * ds)).collect();
 
-        // Shear: cumulative integral of load; start at zero (free ends).
-        let mut swsf = vec![0.0f64; n + 1];
-        for i in 0..n {
-            swsf[i + 1] = swsf[i] + load[i] * ds;
+        // Peak: the stations, plus the exact extremum inside every
+        // segment between items (where the shear crosses zero).
+        let mut best = (0usize, 0.0f64, 1.0f64);
+        for (i, &m) in swbm.iter().enumerate() {
+            if m.abs() > best.1 {
+                best = (i, m.abs(), m.signum());
+            }
         }
-        // Moment: cumulative integral of shear; start at zero, and trim
-        // the residual end moment (lumping artifact) out linearly so both
-        // ends are free.
-        let end_residual = swsf[n];
-        let mut swbm = vec![0.0f64; n + 1];
-        for i in 0..n {
-            swbm[i + 1] = swbm[i] + (swsf[i] + swsf[i + 1]) / 2.0 * ds;
-        }
-        for i in 0..=n {
-            let frac = i as f64 / n as f64;
-            swsf[i] -= end_residual * frac;
-            swbm[i] -= swbm[n] * frac;
-        }
-
-        let (peak_idx, peak, sign) =
-            swbm.iter()
-                .enumerate()
-                .fold((0usize, 0.0f64, 1.0f64), |acc, (i, &m)| {
-                    if m.abs() > acc.1 {
-                        (i, m.abs(), m.signum())
-                    } else {
-                        acc
+        let mut cuts: Vec<f64> = std::iter::once(0.0)
+            .chain(sorted.iter().map(|i| i.0))
+            .chain(std::iter::once(l))
+            .collect();
+        cuts.dedup();
+        for w in cuts.windows(2) {
+            let (x0, x1) = (w[0], w[1]);
+            // Shear just after the item at x0: V0 + q (x - x0).
+            let v0 = shear_at(x0);
+            if q > 0.0 {
+                let x_star = x0 - v0 / q;
+                if x_star > x0 && x_star < x1 {
+                    let m = trimmed_moment(x_star);
+                    if m.abs() > best.1 {
+                        best = (((x_star / ds).round() as usize).min(n), m.abs(), m.signum());
                     }
-                });
+                }
+            }
+            let m = trimmed_moment(x1);
+            if m.abs() > best.1 {
+                best = (((x1 / ds).round() as usize).min(n), m.abs(), m.signum());
+            }
+        }
+        let (peak_idx, peak, sign) = best;
 
         HullGirderResult {
             peak_swbm_tm: peak,
@@ -819,7 +867,13 @@ impl HullForm {
         }
         let theta = 0.5 * (lo + hi);
         let t_mid = solve_draft(theta.tan());
-        let (vol, _moment) = self.trimmed_volume_moment(t_mid, theta.tan());
+        let (vol, moment) = self.trimmed_volume_moment(t_mid, theta.tan());
+        // The achieved LCB; a request the trim cap cannot reach is an
+        // error, not a silently clamped answer.
+        let achieved_lcb = moment / vol.max(1e-12);
+        if (achieved_lcb - lcg_from_midship_m).abs() > 1e-3 * self.loa_m.max(1.0) {
+            return None;
+        }
         let half = self.loa_m / 2.0;
         let gm = kg_m.map(|kg| {
             let row = self.hydrostatics(t_mid);
@@ -831,7 +885,7 @@ impl HullForm {
             aft_draft_m: (t_mid - half * theta.tan()).max(0.0),
             trim_m: t_mid + half * theta.tan() - (t_mid - half * theta.tan()).max(0.0),
             trim_angle_deg: theta.to_degrees(),
-            lcb_m: lcg_from_midship_m,
+            lcb_m: achieved_lcb,
             displacement_t: vol * RHO_SEA_T_M3,
             gm_m: gm,
         })
@@ -1032,6 +1086,41 @@ impl HullForm {
     }
 }
 
+impl HullForm {
+    /// [`Self::damage_stability`] with the hull depth: if the damaged
+    /// waterline immerses the deck at either end (mean draft plus half the
+    /// trim reaches the depth) the reserve buoyancy is gone, so the case
+    /// fails the one-compartment floor with a note instead of passing on
+    /// GM alone.
+    pub fn damage_stability_with_depth(
+        &self,
+        displacement_t: f64,
+        lcg_from_midship_m: f64,
+        kg_m: f64,
+        free_surface_moment_tm: f64,
+        compartments: &[DamageCompartment],
+        depth_m: f64,
+    ) -> Option<DamageResult> {
+        let mut r = self.damage_stability(
+            displacement_t,
+            lcg_from_midship_m,
+            kg_m,
+            free_surface_moment_tm,
+            compartments,
+        )?;
+        if depth_m.is_finite() && depth_m > 0.0 {
+            let worst = r.mean_draft_m + 0.5 * r.trim_m.abs();
+            if worst >= depth_m {
+                r.passes_one_compartment = false;
+                r.notes.push(format!(
+                    "deck immersed: damaged draft {worst:.2} m reaches the depth {depth_m:.2} m (no reserve buoyancy)"
+                ));
+            }
+        }
+        Some(r)
+    }
+}
+
 /// Half-breadth offsets of one station (review 7H leftover: hull offsets
 /// and Bonjean curves from real sections).
 #[derive(Debug, Clone, PartialEq)]
@@ -1046,8 +1135,8 @@ pub struct SectionOffsets {
 
 impl SectionOffsets {
     /// Half-breadth at a draft: linear between table points, zero below
-    /// the keel and beyond the table (a closed-ish top is the table's own
-    /// responsibility).
+    /// the keel, and the top offset continued wall-sided above the table
+    /// (consistent with [`Self::area_to`]).
     pub fn half_breadth_at(&self, draft_m: f64) -> f64 {
         let t = draft_m.max(0.0);
         let table = &self.half_breadths;
@@ -1088,7 +1177,10 @@ impl SectionOffsets {
             }
             area += 0.5 * (y0 + y1) * (z1 - z0);
         }
-        2.0 * area
+        // Above the table the section continues wall-sided at the top
+        // half-breadth, matching [`Self::half_breadth_at`].
+        let (z_top, y_top) = *table.last().expect("non-empty");
+        2.0 * (area + y_top * (t - z_top).max(0.0))
     }
 }
 
@@ -2196,5 +2288,122 @@ mod girder_tests {
         }];
         let r = h.hull_girder_strength(&items, 40);
         assert!((r.peak_swbm_knm() - r.peak_swbm_tm * G_N_PER_KG).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod phase8_hydro_tests {
+    use super::*;
+
+    fn ship() -> HullForm {
+        HullForm {
+            loa_m: 140.0,
+            boa_m: 22.0,
+            cb: 0.72,
+            cwp: 0.85,
+        }
+    }
+
+    /// Regression (8B16): items are interval loads shared between interval
+    /// centres, weights are conserved even outside [0, L], and a midship
+    /// mass gives M L / 8 to within a tenth of a percent (the old half
+    /// station shift needed 3 %).
+    #[test]
+    fn weight_splitting_conserves_mass_and_centres_correctly() {
+        let h = ship();
+        let r = h.hull_girder_strength(
+            &[WeightItem {
+                x_m: 70.0,
+                mass_t: 2_000.0,
+            }],
+            70,
+        );
+        let hand = 2_000.0 * 140.0 / 8.0;
+        assert!(
+            (r.peak_swbm_tm - hand).abs() < 1e-3 * hand,
+            "{} vs {hand}",
+            r.peak_swbm_tm
+        );
+        // Symmetric loading gives a symmetric curve.
+        let n = r.swbm_tm.len() - 1;
+        for i in 0..=n / 2 {
+            assert!((r.swbm_tm[i] - r.swbm_tm[n - i]).abs() < 1e-6 * hand);
+        }
+        // Items past either end are moved onto the end: the shear still
+        // closes to zero (a negative or lost weight would not).
+        let off = h.hull_girder_strength(
+            &[
+                WeightItem {
+                    x_m: -30.0,
+                    mass_t: 500.0,
+                },
+                WeightItem {
+                    x_m: 400.0,
+                    mass_t: 500.0,
+                },
+                WeightItem {
+                    x_m: 70.0,
+                    mass_t: 1_000.0,
+                },
+            ],
+            70,
+        );
+        assert!(off.swsf_t[0].abs() < 1e-6 && off.swsf_t[70].abs() < 1e-6);
+        assert!(off.peak_swbm_tm.is_finite());
+        // A NaN item never passes.
+        let nan = h.hull_girder_strength(
+            &[WeightItem {
+                x_m: f64::NAN,
+                mass_t: 1.0,
+            }],
+            10,
+        );
+        assert!(!nan.passed && nan.peak_swbm_tm.is_nan());
+    }
+
+    /// Regression (8A11): the trim solver reports the LCB it achieved and
+    /// refuses a request beyond the trim cap instead of clamping silently.
+    #[test]
+    fn trim_reports_the_achieved_lcb_and_refuses_unreachable_requests() {
+        let h = ship();
+        let ok = h.trim_equilibrium(13_000.0, 1.5, None).unwrap();
+        assert!((ok.lcb_m - 1.5).abs() < 1e-3, "{}", ok.lcb_m);
+        // An LCG a third of the length from midship cannot be balanced.
+        assert!(h.trim_equilibrium(13_000.0, 50.0, None).is_none());
+    }
+
+    /// Regression (8A11): flooding to the deck is not a pass on GM alone.
+    #[test]
+    fn deck_immersion_fails_the_damage_screen() {
+        let h = ship();
+        let comps = vec![DamageCompartment {
+            name: "hold".into(),
+            volume_m3: 6_000.0,
+            centroid: (0.0, 0.0, 6.0),
+            free_surface_moment_tm: 0.0,
+        }];
+        let shallow = h
+            .damage_stability_with_depth(13_000.0, 0.0, 8.0, 0.0, &comps, 30.0)
+            .unwrap();
+        assert!(shallow.passes_one_compartment);
+        let flooded = h
+            .damage_stability_with_depth(13_000.0, 0.0, 8.0, 0.0, &comps, 7.0)
+            .unwrap();
+        assert!(!flooded.passes_one_compartment);
+        assert!(flooded.notes.iter().any(|n| n.contains("deck immersed")));
+    }
+
+    /// Regression (8B15): the half-breadth and the section area agree above
+    /// the top of the table (wall-sided continuation).
+    #[test]
+    fn section_area_continues_wall_sided_above_the_table() {
+        let s = SectionOffsets {
+            x_from_midship_m: 0.0,
+            half_breadths: vec![(0.0, 0.0), (2.0, 4.0)],
+        };
+        let top = s.area_to(2.0);
+        assert!((top - 8.0).abs() < 1e-12, "{top}");
+        assert_eq!(s.half_breadth_at(3.0), 4.0);
+        assert!((s.area_to(3.0) - top - 2.0 * 4.0 * 1.0).abs() < 1e-12);
     }
 }

@@ -162,21 +162,51 @@ pub fn tank_free_surface_moment_tm(tank: &TankCompartment) -> Result<f64, Floodi
 /// [`damage_stability`](crate::HullForm::damage_stability). Pass a
 /// non-empty `free_surface_override_tm` to replace the square-plan
 /// estimate with the real plan's `mu·rho·l·b³/12`.
+///
+/// An empty or completely full tank has no free surface, so its
+/// free-surface moment is zero at fractions 0 and 1. The compartment sits
+/// at the origin in plan; use [`tank_stage_compartment_at`] to place it.
 pub fn tank_stage_compartment(
     tank: &TankCompartment,
     fill_fraction: f64,
     free_surface_override_tm: Option<f64>,
 ) -> Result<crate::DamageCompartment, FloodingError> {
+    tank_stage_compartment_at(tank, fill_fraction, free_surface_override_tm, 0.0, 0.0)
+}
+
+/// [`tank_stage_compartment`] positioned in the ship: `x_from_midship_m`
+/// (+ forward) and `y_from_centreline_m` (+ starboard) locate the tank
+/// centroid in plan, so the floodwater moves the longitudinal and
+/// transverse CG.
+pub fn tank_stage_compartment_at(
+    tank: &TankCompartment,
+    fill_fraction: f64,
+    free_surface_override_tm: Option<f64>,
+    x_from_midship_m: f64,
+    y_from_centreline_m: f64,
+) -> Result<crate::DamageCompartment, FloodingError> {
     validate_tank(tank)?;
     if !fill_fraction.is_finite() || !(0.0..=1.0).contains(&fill_fraction) {
         return Err(FloodingError::InvalidFraction);
     }
+    if !x_from_midship_m.is_finite() || !y_from_centreline_m.is_finite() {
+        return Err(FloodingError::InvalidTank);
+    }
+    let slack = fill_fraction > 0.0 && fill_fraction < 1.0;
+    let free_surface = if slack {
+        free_surface_override_tm.unwrap_or(tank_free_surface_moment_tm(tank)?)
+    } else {
+        0.0
+    };
     Ok(crate::DamageCompartment {
         name: tank.name.clone(),
         volume_m3: flood_volume_m3(tank, fill_fraction)?,
-        centroid: (0.0, 0.0, flood_cg_z(tank, fill_fraction)?),
-        free_surface_moment_tm: free_surface_override_tm
-            .unwrap_or(tank_free_surface_moment_tm(tank)?),
+        centroid: (
+            x_from_midship_m,
+            y_from_centreline_m,
+            flood_cg_z(tank, fill_fraction)?,
+        ),
+        free_surface_moment_tm: free_surface,
     })
 }
 
@@ -263,7 +293,7 @@ impl crate::HullForm {
         flood_area_m2: f64,
     ) -> Result<(f64, Vec<crate::FloodStage>), crate::ProbabilisticError> {
         if n_stages == 0 {
-            return Err(crate::ProbabilisticError::UnsolvedDamage);
+            return Err(crate::ProbabilisticError::InvalidStageCount);
         }
         let equalization_s = cross_flooding_time(
             head0_m,
@@ -273,7 +303,7 @@ impl crate::HullForm {
             supply_area_m2,
             flood_area_m2,
         )
-        .map_err(|_| crate::ProbabilisticError::UnsolvedDamage)?;
+        .map_err(|_| crate::ProbabilisticError::InvalidDuct)?;
         let fractions = equalization_stage_fractions(n_stages);
         let mut stages = Vec::with_capacity(n_stages as usize);
         for fraction in fractions {
@@ -350,7 +380,7 @@ impl crate::HullForm {
         flood_area_m2: f64,
     ) -> Result<(f64, Vec<crate::FloodStage>), crate::ProbabilisticError> {
         if n_stages == 0 {
-            return Err(crate::ProbabilisticError::UnsolvedDamage);
+            return Err(crate::ProbabilisticError::InvalidStageCount);
         }
         let equalization_s = cross_flooding_time(
             head0_m,
@@ -360,7 +390,7 @@ impl crate::HullForm {
             supply_area_m2,
             flood_area_m2,
         )
-        .map_err(|_| crate::ProbabilisticError::UnsolvedDamage)?;
+        .map_err(|_| crate::ProbabilisticError::InvalidDuct)?;
         let mut stages = Vec::with_capacity(n_stages as usize);
         for eq_fraction in equalization_stage_fractions(n_stages) {
             let scaled: Vec<crate::DamageCompartment> = compartments
@@ -456,7 +486,7 @@ mod tests {
             hull.damage_stages_equalization(
                 30_000.0, 0.0, 9.0, 200.0, &comps, 0, 2.0, 0.2, 0.6, 500.0, 60.0
             ),
-            Err(crate::ProbabilisticError::UnsolvedDamage)
+            Err(crate::ProbabilisticError::InvalidStageCount)
         );
     }
 
@@ -511,6 +541,22 @@ mod tests {
                 30_000.0, 0.0, 9.0, 0.0, &comps, 0, 2.0, 0.3, 0.6, 600.0, 600.0
             )
             .is_err());
+    }
+
+    /// Regression (8A11): a tank keeps its plan position, and an empty or
+    /// full tank has no free surface.
+    #[test]
+    fn staged_tank_keeps_position_and_drops_free_surface_when_full_or_empty() {
+        let t = tank();
+        let half = tank_stage_compartment_at(&t, 0.5, None, 12.0, -4.0).unwrap();
+        assert_eq!(half.centroid.0, 12.0);
+        assert_eq!(half.centroid.1, -4.0);
+        assert!(half.free_surface_moment_tm > 0.0);
+        for f in [0.0, 1.0] {
+            let c = tank_stage_compartment(&t, f, Some(500.0)).unwrap();
+            assert_eq!(c.free_surface_moment_tm, 0.0, "fraction {f}");
+        }
+        assert!(tank_stage_compartment_at(&t, 0.5, None, f64::NAN, 0.0).is_err());
     }
 
     fn tank() -> TankCompartment {

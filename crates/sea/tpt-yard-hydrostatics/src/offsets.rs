@@ -37,6 +37,8 @@ use super::{
 /// the baseline, or fewer than two stations (each of at least two
 /// offsets) are given.
 pub fn parse_offsets_csv(text: &str) -> Result<Bonjean, String> {
+    // A leading UTF-8 byte-order mark (Excel "CSV UTF-8") is not data.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut rows: Vec<(f64, f64, f64, usize)> = Vec::new();
     let mut seen_content = false;
     for (i, raw) in text.lines().enumerate() {
@@ -47,19 +49,44 @@ pub fn parse_offsets_csv(text: &str) -> Result<Bonjean, String> {
         }
         let first_content = !seen_content;
         seen_content = true;
-        let cells: Vec<&str> = line.split([',', ';', '\t']).map(str::trim).collect();
+        // One delimiter per line: ';' or tab (decimal commas allowed, as
+        // European spreadsheets write them) else ','.
+        let (delim, decimal_comma) = if line.contains(';') {
+            (';', true)
+        } else if line.contains('\t') {
+            ('\t', true)
+        } else {
+            (',', false)
+        };
+        let cells: Vec<String> = line
+            .split(delim)
+            .map(|c| {
+                let c = c.trim();
+                if decimal_comma {
+                    c.replace(',', ".")
+                } else {
+                    c.to_string()
+                }
+            })
+            .collect();
         let nums: Vec<Result<f64, _>> = cells.iter().map(|c| c.parse::<f64>()).collect();
-        if nums.iter().any(Result::is_err) {
-            if first_content {
-                continue; // header row
-            }
+        let bad = nums.iter().filter(|n| n.is_err()).count();
+        if bad == nums.len() && first_content {
+            continue; // an all-text first row is the header
+        }
+        if bad > 0 {
             return Err(format!(
                 "line {line_no}: expected three numbers, got '{line}'"
             ));
         }
         if cells.len() != 3 {
+            let hint = if delim == ',' && cells.len() == 6 {
+                " (decimal commas? separate the columns with ';' or a tab)"
+            } else {
+                ""
+            };
             return Err(format!(
-                "line {line_no}: expected station_x_m, draft_m, half_breadth_m ({} columns found)",
+                "line {line_no}: expected station_x_m, draft_m, half_breadth_m ({} columns found){hint}",
                 cells.len()
             ));
         }
@@ -646,5 +673,43 @@ station_x_m, draft_m, half_breadth_m
             let err = parse_offsets_csv(text).expect_err(text);
             assert!(err.contains(needle), "'{text}' -> {err}");
         }
+    }
+
+    /// Regression (8B15): a BOM is skipped, a typo in the first numeric row
+    /// is an error (not a silent header), and ';' / tab files with decimal
+    /// commas load.
+    #[test]
+    fn reader_handles_bom_typos_and_decimal_commas() {
+        let plain = "x,z,y\n-1,0,0\n-1,1,0.5\n1,0,0\n1,1,0.5\n";
+        let a = parse_offsets_csv(plain).unwrap();
+        let bom = format!("\u{feff}{plain}");
+        assert_eq!(parse_offsets_csv(&bom).unwrap().stations, a.stations);
+        // Typo in the first numeric row: not a header any more.
+        let typo = "station,draft,half\n-1,0,0\n-1,1,0.5\n1,0,0\n1,1,0.5\n";
+        assert!(
+            parse_offsets_csv(typo).is_ok(),
+            "an all-text header row is fine"
+        );
+        let bad_first = "-1,0,0.O\n-1,1,0.5\n1,0,0\n1,1,0.5\n";
+        let err = parse_offsets_csv(bad_first).unwrap_err();
+        assert!(
+            err.contains("line 1") && err.contains("three numbers"),
+            "{err}"
+        );
+        let half_text = "-1,x,0\n-1,1,0.5\n";
+        assert!(
+            parse_offsets_csv(half_text).is_err(),
+            "a mixed first row is an error"
+        );
+        // ';' and tab with decimal commas.
+        let semi = "x;z;y\n-1,5;0;0\n-1,5;1;0,5\n1,5;0;0\n1,5;1;0,5\n";
+        let t = parse_offsets_csv(semi).unwrap();
+        assert_eq!(t.stations[0].x_from_midship_m, -1.5);
+        assert_eq!(t.stations[0].half_breadths[1], (1.0, 0.5));
+        let tab = semi.replace(';', "\t");
+        assert_eq!(parse_offsets_csv(&tab).unwrap().stations, t.stations);
+        // Six comma cells hint at decimal commas.
+        let err = parse_offsets_csv("-1,5,0,0,0,0\n").unwrap_err();
+        assert!(err.contains("decimal commas"), "{err}");
     }
 }

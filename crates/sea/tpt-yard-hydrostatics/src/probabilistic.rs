@@ -42,8 +42,14 @@ pub enum ProbabilisticError {
     InvalidSubdivisionLength,
     /// The damage zone bounds must satisfy `0 <= x1 < x2 <= Ls` (m).
     InvalidZone,
-    /// The damaged equilibrium could not be solved for the given loading.
+    /// The damaged equilibrium could not be solved for the given loading
+    /// (or the requested trim lies beyond the model's range).
     UnsolvedDamage,
+    /// The number of flooding stages must be at least one.
+    InvalidStageCount,
+    /// The cross-flooding duct data is not physical (head, areas or
+    /// discharge coefficient).
+    InvalidDuct,
 }
 
 impl std::fmt::Display for ProbabilisticError {
@@ -57,6 +63,12 @@ impl std::fmt::Display for ProbabilisticError {
             ),
             ProbabilisticError::UnsolvedDamage => {
                 f.write_str("damaged equilibrium could not be solved")
+            }
+            ProbabilisticError::InvalidStageCount => {
+                f.write_str("the number of flooding stages must be at least 1")
+            }
+            ProbabilisticError::InvalidDuct => {
+                f.write_str("the cross-flooding duct data is not physical")
             }
         }
     }
@@ -567,7 +579,7 @@ impl HullForm {
         n_stages: u32,
     ) -> Result<Vec<FloodStage>, ProbabilisticError> {
         if n_stages == 0 {
-            return Err(ProbabilisticError::UnsolvedDamage);
+            return Err(ProbabilisticError::InvalidStageCount);
         }
         let mut stages = Vec::with_capacity(n_stages as usize);
         for i in 1..=n_stages {
@@ -886,7 +898,7 @@ mod tests {
         // Zero stages refused.
         assert_eq!(
             hull.damage_stages(30_000.0, 0.0, 9.0, 200.0, &compartments, 0),
-            Err(ProbabilisticError::UnsolvedDamage)
+            Err(ProbabilisticError::InvalidStageCount)
         );
     }
 
