@@ -533,8 +533,10 @@ mod tests {
 
     #[test]
     fn pressure_test_never_silently_becomes_ndt() {
-        let mut qm = QualityManagement::default();
-        qm.ndt_methods = vec![NdtMethod::VisualInspection];
+        let mut qm = QualityManagement {
+            ndt_methods: vec![NdtMethod::VisualInspection],
+            ..Default::default()
+        };
         let plan = qm.generate_inspection_plan(&panel_line());
         assert_eq!(plan[3].method, NdtMethod::PressureTesting);
         assert!(!plan[3].substituted);
