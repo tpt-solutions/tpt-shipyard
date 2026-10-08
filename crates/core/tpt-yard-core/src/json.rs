@@ -83,7 +83,11 @@ impl Value {
     /// Number as `u64` (errors on negative or fractional values).
     pub fn as_u64(&self) -> Option<u64> {
         match self {
-            Value::Number(n) if *n >= 0.0 && n.fract() == 0.0 && n.abs() <= u64::MAX as f64 => {
+            // 2^64 is exactly representable and is the first value out of
+            // range (`u64::MAX as f64` rounds up to it).
+            Value::Number(n)
+                if *n >= 0.0 && n.fract() == 0.0 && *n < 18_446_744_073_709_551_616.0 =>
+            {
                 Some(*n as u64)
             }
             _ => None,
@@ -163,7 +167,9 @@ impl Value {
             Value::Null => out.push_str("null"),
             Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Value::Number(n) => {
-                if n.fract() == 0.0 && n.abs() < 1e15 {
+                if *n == 0.0 && n.is_sign_negative() {
+                    out.push_str("-0");
+                } else if n.fract() == 0.0 && n.abs() < 1e15 {
                     out.push_str(&format!("{}", *n as i64));
                 } else if n.is_finite() {
                     out.push_str(&format!("{n}"));
@@ -307,6 +313,9 @@ impl<'a> Parser<'a> {
             self.expect(b':')?;
             self.skip_ws();
             let val = self.value()?;
+            if pairs.iter().any(|(k, _): &(String, Value)| *k == key) {
+                return Err(self.err(&format!("duplicate object key '{key}'")));
+            }
             pairs.push((key, val));
             self.skip_ws();
             match self.peek() {
@@ -392,6 +401,9 @@ impl<'a> Parser<'a> {
                         }
                         _ => return Err(self.err("invalid escape character")),
                     }
+                }
+                0x00..=0x1F => {
+                    return Err(self.err("unescaped control character in string"));
                 }
                 _ => {
                     // Consume a full UTF-8 sequence.
@@ -550,6 +562,41 @@ mod tests {
         assert!(Value::parse("1 2").is_err());
         assert!(Value::parse(r#""unterminated"#).is_err());
         assert!(Value::parse("").is_err());
+    }
+
+    #[test]
+    fn control_chars_in_strings_rejected() {
+        assert!(Value::parse("\"a\nb\"").is_err());
+        assert!(Value::parse("\"a\tb\"").is_err());
+        assert!(Value::parse("\"a\u{1}b\"").is_err());
+        // Escaped forms remain fine.
+        assert!(Value::parse(r#""a\nb""#).is_ok());
+    }
+
+    #[test]
+    fn duplicate_keys_rejected() {
+        assert!(Value::parse(r#"{"a":1,"a":2}"#).is_err());
+        assert!(Value::parse(r#"{"a":{"a":1},"b":{"a":2}}"#).is_ok());
+    }
+
+    #[test]
+    fn negative_zero_preserved() {
+        let s = Value::Number(-0.0).to_string_compact();
+        assert_eq!(s, "-0");
+        let back = Value::parse(&s).unwrap().as_f64().unwrap();
+        assert!(back == 0.0 && back.is_sign_negative());
+        assert_eq!(Value::Number(0.0).to_string_compact(), "0");
+    }
+
+    #[test]
+    fn as_u64_range_and_integrality() {
+        assert_eq!(Value::Number(18446744073709551616.0).as_u64(), None);
+        assert_eq!(Value::Number(1e30).as_u64(), None);
+        assert_eq!(Value::Number(1.5).as_u64(), None);
+        assert_eq!(Value::Number(-1.0).as_u64(), None);
+        assert_eq!(Value::Number(f64::NAN).as_u64(), None);
+        assert_eq!(Value::Number(42.0).as_u64(), Some(42));
+        assert_eq!(Value::Number(9007199254740992.0).as_u64(), Some(1 << 53));
     }
 
     #[test]
